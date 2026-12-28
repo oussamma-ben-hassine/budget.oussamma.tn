@@ -133,6 +133,7 @@ async fn main() {
         .route("/api/auth/sso/{slug}/start", get(auth::sso_start_handler))
         .route("/api/auth/sso/{slug}/callback", get(auth::sso_callback_handler))
         .route("/api/auth/callback/oussamma", get(auth::sso_callback_oussamma_handler))
+        .route("/callback", get(auth::sso_callback_oussamma_handler))
         .route("/api/auth/dev-login", post(auth::dev_login_handler))
         .route("/api/auth/me", get(auth::me_handler))
         .route("/api/accounts", get(budget::list_accounts_handler).post(budget::create_account_handler))
