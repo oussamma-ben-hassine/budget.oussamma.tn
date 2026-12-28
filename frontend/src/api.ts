@@ -38,6 +38,29 @@ export async function apiFetch<T>(path: string, opts: RequestInit = {}): Promise
   return data as T;
 }
 
+export async function apiUploadFile<T>(path: string, formData: FormData): Promise<T> {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`${getApiBase()}${path}`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+  const text = await res.text();
+  let data: any = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
 export function startSsoLogin(slug = 'oussamma'): void {
   const base = getApiBase();
   const isNative = typeof window !== 'undefined' && (window.location.protocol === 'capacitor:' || window.location.protocol === 'file:');

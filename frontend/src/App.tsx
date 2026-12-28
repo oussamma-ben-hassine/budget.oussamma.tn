@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Wallet,
   TrendingUp,
@@ -15,8 +15,10 @@ import {
   AlertTriangle,
   PieChart,
   List,
+  FileText,
+  CreditCard,
 } from 'lucide-react';
-import { apiFetch, getToken, setToken, startSsoLogin } from './api';
+import { apiFetch, apiUploadFile, getToken, setToken, startSsoLogin } from './api';
 import type {
   Account,
   AiInsightReport,
@@ -27,28 +29,83 @@ import type {
   User,
 } from './types';
 
-const CATEGORIES = [
-  'Logement',
-  'Énergie',
-  'Assurances',
-  'Télécom',
-  'Courses',
-  'Restauration',
-  'Transport',
-  'Retraits Tunisie',
-  'Retraits DAB',
-  'Sport & Loisirs',
-  'Abonnements',
-  'Paiement 4X',
-  'Frais bancaires',
-  'Salaire',
-  'Remboursements & Revenus',
-  'Transfert interne',
-  'Divers',
-];
+const CATEGORY_META: Record<string, { icon: string; color: string }> = {
+  Logement: { icon: '🏠', color: '#4F46E5' },
+  Énergie: { icon: '⚡', color: '#F59E0B' },
+  Assurances: { icon: '🛡️', color: '#0EA5E9' },
+  Télécom: { icon: '📱', color: '#8B5CF6' },
+  Courses: { icon: '🛒', color: '#10B981' },
+  Restauration: { icon: '🍽️', color: '#EC4899' },
+  Transport: { icon: '🚗', color: '#06B6D4' },
+  'Retraits Tunisie': { icon: '💵', color: '#F97316' },
+  'Retraits DAB': { icon: '🏧', color: '#EA580C' },
+  'Sport & Loisirs': { icon: '🏋️', color: '#6366F1' },
+  Abonnements: { icon: '🔄', color: '#A855F7' },
+  'Paiement 4X': { icon: '💳', color: '#EF4444' },
+  'Frais bancaires': { icon: '⚠️', color: '#DC2626' },
+  Salaire: { icon: '💰', color: '#16A34A' },
+  'Remboursements & Revenus': { icon: '🤝', color: '#22C55E' },
+  'Transfert interne': { icon: '↔️', color: '#64748B' },
+  Divers: { icon: '📦', color: '#94A3B8' },
+};
+
+const CATEGORIES = Object.keys(CATEGORY_META);
+
+function getCatMeta(cat: string) {
+  return CATEGORY_META[cat] || { icon: '📦', color: '#94A3B8' };
+}
 
 function fmtEur(n: number): string {
   return new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(n);
+}
+
+function DonutChart({ items, total }: { items: { category: string; amount: number }[]; total: number }) {
+  const size = 160;
+  const stroke = 24;
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+
+  if (total <= 0 || items.length === 0) {
+    return (
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--surface-2)" strokeWidth={stroke} />
+        <text x="50%" y="50%" textAnchor="middle" dy=".35em" fontSize="13" fill="var(--muted)">0 €</text>
+      </svg>
+    );
+  }
+
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ flexShrink: 0 }}>
+      {items.slice(0, 8).map((item) => {
+        const pct = item.amount / total;
+        const dash = pct * circ;
+        const currentOffset = offset;
+        offset += dash;
+        const meta = getCatMeta(item.category);
+        return (
+          <circle
+            key={item.category}
+            cx={size / 2}
+            cy={size / 2}
+            r={r}
+            fill="none"
+            stroke={meta.color}
+            strokeWidth={stroke}
+            strokeDasharray={`${dash} ${circ - dash}`}
+            strokeDashoffset={-currentOffset}
+            transform={`rotate(-90 ${size / 2} ${size / 2})`}
+          />
+        );
+      })}
+      <text x="50%" y="46%" textAnchor="middle" fontSize="11" fill="var(--muted)" fontWeight="600">
+        DÉPENSES
+      </text>
+      <text x="50%" y="59%" textAnchor="middle" fontSize="14" fill="var(--text)" fontWeight="800">
+        {Math.round(total)} €
+      </text>
+    </svg>
+  );
 }
 
 export default function App() {
@@ -64,8 +121,8 @@ export default function App() {
   const [reports, setReports] = useState<AiInsightReport[]>([]);
   const [chatMsgs, setChatMsgs] = useState<ChatMessage[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
+  const [importStatus, setImportStatus] = useState('');
 
-  // Forms
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [txAccountId, setTxAccountId] = useState<number>(0);
   const [txLabel, setTxLabel] = useState('');
@@ -74,6 +131,10 @@ export default function App() {
   const [txCat, setTxCat] = useState('');
   const [importText, setImportText] = useState('');
   const [searchQ, setSearchQ] = useState('');
+  const [filterCat, setFilterCat] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [newAccName, setNewAccName] = useState('');
   const [newAccBank, setNewAccBank] = useState('');
@@ -86,7 +147,6 @@ export default function App() {
   const [chatInput, setChatInput] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
 
-  // Admin
   const [adminSso, setAdminSso] = useState<any>(null);
   const [ssoCid, setSsoCid] = useState('');
   const [ssoCsec, setSsoCsec] = useState('');
@@ -185,10 +245,43 @@ export default function App() {
     }
   }
 
-  async function handleImport() {
+  async function handleFilesUpload(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    setUploading(true);
     setErrorMsg('');
+    setImportStatus('');
+    let totalImported = 0;
+    let totalDetected = 0;
+    let totalSkipped = 0;
     try {
-      const res = await apiFetch<{ imported: number }>('/api/transactions/import', {
+      for (const file of Array.from(files)) {
+        const fd = new FormData();
+        fd.append('account_id', String(txAccountId || accounts[0]?.id || 1));
+        fd.append('file', file);
+        const res = await apiUploadFile<{ detected: number; imported: number; skipped: number; file: string }>(
+          '/api/transactions/import-file',
+          fd
+        );
+        totalDetected += res.detected;
+        totalImported += res.imported;
+        totalSkipped += res.skipped;
+      }
+      setImportStatus(
+        `✅ ${totalImported} opération(s) importée(s) (${totalDetected} détectée(s), ${totalSkipped} doublon(s) ignoré(s)).`
+      );
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleImportText() {
+    setErrorMsg('');
+    setImportStatus('');
+    try {
+      const res = await apiFetch<{ imported: number; skipped?: number }>('/api/transactions/import', {
         method: 'POST',
         body: JSON.stringify({
           account_id: txAccountId || accounts[0]?.id,
@@ -197,8 +290,8 @@ export default function App() {
         }),
       });
       setImportText('');
+      setImportStatus(`✅ ${res.imported} opération(s) importée(s) !`);
       await refreshData(month);
-      alert(`${res.imported} transaction(s) importée(s) et catégorisée(s) !`);
     } catch (e: any) {
       setErrorMsg(e.message);
     }
@@ -304,14 +397,19 @@ export default function App() {
 
   const filteredTx = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
-    if (!q) return transactions;
-    return transactions.filter(
-      (t) =>
-        t.label.toLowerCase().includes(q) ||
-        t.category.toLowerCase().includes(q) ||
-        t.account_name.toLowerCase().includes(q)
-    );
-  }, [transactions, searchQ]);
+    return transactions.filter((t) => {
+      if (filterCat && t.category !== filterCat) return false;
+      if (
+        q &&
+        !t.label.toLowerCase().includes(q) &&
+        !t.category.toLowerCase().includes(q) &&
+        !t.account_name.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [transactions, searchQ, filterCat]);
 
   if (loading) {
     return (
@@ -333,7 +431,7 @@ export default function App() {
             <span>SmartBudget</span>
           </div>
           <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 24 }}>
-            Gestion de dépenses & analyse financière par IA connectée à <strong>oussamma.tn</strong>
+            Votre copilote financier façon Bankin', connecté à <strong>oussamma.tn</strong>
           </p>
 
           {errorMsg && (
@@ -366,10 +464,6 @@ export default function App() {
               Connexion Sandbox (Dev)
             </button>
           )}
-
-          <div style={{ marginTop: 20, fontSize: 12, color: 'var(--muted)' }}>
-            IA : {bootstrap?.ai_enabled ? `${bootstrap.ai_provider} (${bootstrap.ai_model})` : 'Synchronisation oussamma.tn prête'}
-          </div>
         </div>
       </div>
     );
@@ -387,23 +481,23 @@ export default function App() {
           <div>
             <div>SmartBudget</div>
             <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 500 }}>
-              budget.oussamma.tn · {bootstrap?.ai_enabled ? `IA ${bootstrap.ai_provider}` : 'Mode analytique'}
+              budget.oussamma.tn · {bootstrap?.ai_enabled ? `IA ${bootstrap.ai_provider}` : 'Coach Financier'}
             </div>
           </div>
         </div>
 
         <nav className="nav-tabs">
           <button className={`tab-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => setTab('dashboard')}>
-            <PieChart size={15} /> Tableau de bord
+            <PieChart size={15} /> Synthèse
           </button>
           <button className={`tab-btn ${tab === 'transactions' ? 'active' : ''}`} onClick={() => setTab('transactions')}>
-            <List size={15} /> Transactions
+            <List size={15} /> Opérations & Import
           </button>
           <button className={`tab-btn ${tab === 'budgets' ? 'active' : ''}`} onClick={() => setTab('budgets')}>
-            <Wallet size={15} /> Comptes & Budgets
+            <CreditCard size={15} /> Comptes & Budgets
           </button>
           <button className={`tab-btn ${tab === 'ai' ? 'active' : ''}`} onClick={() => setTab('ai')}>
-            <Sparkles size={15} /> Analyse IA
+            <Sparkles size={15} /> Coach IA
           </button>
           {(user.role === 'super-admin' || user.role === 'admin') && (
             <button
@@ -448,31 +542,44 @@ export default function App() {
 
         {tab === 'dashboard' && (
           <>
+            <div className="account-cards">
+              {accounts.map((a) => (
+                <div key={a.id} className="account-card">
+                  <div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', fontWeight: 600 }}>{a.bank || 'Banque'}</div>
+                    <div style={{ fontWeight: 700, fontSize: 15 }}>{a.name}</div>
+                  </div>
+                  <div className={a.current_balance >= 0 ? 'pos' : 'neg'} style={{ fontWeight: 800, fontSize: 18 }}>
+                    {fmtEur(a.current_balance)}
+                  </div>
+                </div>
+              ))}
+            </div>
+
             <div className="grid-4">
               <div className="card">
-                <div className="kpi-label">Solde cumulé</div>
+                <div className="kpi-label">Patrimoine liquide</div>
                 <div className={`kpi-value ${totalBalance >= 0 ? 'pos' : 'neg'}`}>{fmtEur(totalBalance)}</div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{accounts.length} compte(s) actif(s)</div>
               </div>
               <div className="card">
-                <div className="kpi-label">Revenus ({month})</div>
+                <div className="kpi-label">Entrées ({month})</div>
                 <div className="kpi-value pos">
                   <TrendingUp size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
                   {fmtEur(summary?.income_total || 0)}
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label">Dépenses ({month})</div>
+                <div className="kpi-label">Sorties ({month})</div>
                 <div className="kpi-value neg">
                   <TrendingDown size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
                   {fmtEur(summary?.expense_total || 0)}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  Hors transferts internes ({fmtEur(summary?.transfer_total || 0)})
+                  dont charges fixes : {fmtEur(summary?.recurring_total || 0)}
                 </div>
               </div>
               <div className="card">
-                <div className="kpi-label">Cashflow Net</div>
+                <div className="kpi-label">Reste à vivre / Cashflow</div>
                 <div className={`kpi-value ${(summary?.net_cashflow || 0) >= 0 ? 'pos' : 'neg'}`}>
                   {fmtEur(summary?.net_cashflow || 0)}
                 </div>
@@ -481,52 +588,67 @@ export default function App() {
 
             <div className="grid-2">
               <div className="card">
-                <h3 style={{ marginTop: 0 }}>Répartition des dépenses ({month})</h3>
-                {summary?.by_category?.length ? (
-                  summary.by_category.map((c) => {
-                    const pct = summary.expense_total > 0 ? Math.min(100, (c.amount / summary.expense_total) * 100) : 0;
-                    return (
-                      <div key={c.category} style={{ marginBottom: 12 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                          <span><strong>{c.category}</strong></span>
-                          <span>{fmtEur(c.amount)} ({pct.toFixed(0)}%)</span>
-                        </div>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: `${pct}%`, background: 'var(--accent)' }} />
-                        </div>
-                      </div>
-                    );
-                  })
-                ) : (
-                  <p style={{ color: 'var(--muted)', fontSize: 14 }}>Aucune dépense enregistrée sur ce mois.</p>
-                )}
+                <h3 style={{ marginTop: 0 }}>Répartition par catégorie</h3>
+                <div className="donut-wrap">
+                  <DonutChart items={summary?.by_category || []} total={summary?.expense_total || 0} />
+                  <div style={{ flex: 1, minWidth: 200 }}>
+                    {summary?.by_category?.length ? (
+                      summary.by_category.slice(0, 8).map((c) => {
+                        const meta = getCatMeta(c.category);
+                        const pct = summary.expense_total > 0 ? (c.amount / summary.expense_total) * 100 : 0;
+                        return (
+                          <div
+                            key={c.category}
+                            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, cursor: 'pointer', fontSize: 13 }}
+                            onClick={() => {
+                              setFilterCat(c.category);
+                              setTab('transactions');
+                            }}
+                          >
+                            <span>
+                              <span style={{ marginRight: 6 }}>{meta.icon}</span>
+                              <strong>{c.category}</strong>
+                            </span>
+                            <span>
+                              {fmtEur(c.amount)} <span style={{ color: 'var(--muted)' }}>({pct.toFixed(0)}%)</span>
+                            </span>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <p style={{ color: 'var(--muted)', fontSize: 14 }}>
+                        Importez un relevé PDF (Société Générale ou Revolut) dans « Opérations & Import ».
+                      </p>
+                    )}
+                  </div>
+                </div>
               </div>
 
               <div className="card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <h3 style={{ marginTop: 0 }}>Dernier diagnostic IA</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <h3 style={{ margin: 0 }}>Coach Bankin' & Alertes</h3>
                   <button className="btn btn-primary" onClick={handleRunAiAnalyze} disabled={aiBusy}>
-                    <Sparkles size={15} /> {aiBusy ? 'Analyse...' : 'Analyser avec IA'}
+                    <Sparkles size={15} /> {aiBusy ? 'Analyse...' : 'Audit IA'}
                   </button>
                 </div>
+
+                {summary?.coach_tips?.map((tip, idx) => (
+                  <div key={idx} className="coach-alert">
+                    <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>{tip}</span>
+                  </div>
+                ))}
+
                 {latestReport ? (
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
-                      <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)', fontSize: 14 }}>
-                        Score : {latestReport.score}/100
-                      </span>
-                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>Mois {latestReport.month}</span>
-                    </div>
-                    <p style={{ fontSize: 14, lineHeight: 1.5 }}>{latestReport.summary}</p>
-                    {latestReport.report_json?.alerts?.map((a, i) => (
-                      <div key={i} style={{ fontSize: 13, color: 'var(--danger)', marginBottom: 6, display: 'flex', gap: 6 }}>
-                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} /> {a}
-                      </div>
-                    ))}
+                  <div style={{ marginTop: 10 }}>
+                    <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)', fontSize: 13 }}>
+                      Score santé : {latestReport.score}/100
+                    </span>
+                    <p style={{ fontSize: 13, lineHeight: 1.5, marginTop: 8 }}>{latestReport.summary}</p>
                   </div>
                 ) : (
-                  <p style={{ color: 'var(--muted)', fontSize: 14 }}>
-                    Cliquez sur « Analyser avec IA » pour obtenir un diagnostic complet de vos dépenses.
+                  <p style={{ color: 'var(--muted)', fontSize: 13 }}>
+                    Lancez un Audit IA pour obtenir des recommandations personnalisées sur vos dépenses.
                   </p>
                 )}
               </div>
@@ -537,7 +659,77 @@ export default function App() {
         {tab === 'transactions' && (
           <>
             <div className="card" style={{ marginBottom: 16 }}>
-              <h3 style={{ marginTop: 0 }}>Nouvelle opération</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                <h3 style={{ margin: 0 }}>Importer vos relevés bancaires (PDF ou CSV)</h3>
+                <select
+                  className="select"
+                  style={{ maxWidth: 260 }}
+                  value={txAccountId}
+                  onChange={(e) => setTxAccountId(Number(e.target.value))}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>Compte cible : {a.name} ({a.bank})</option>
+                  ))}
+                </select>
+              </div>
+
+              <div
+                className={`dropzone ${dragging ? 'drag' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragging(false);
+                  handleFilesUpload(e.dataTransfer.files);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.csv,.txt"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleFilesUpload(e.target.files)}
+                />
+                <FileText size={28} style={{ color: 'var(--accent)', marginBottom: 8 }} />
+                <div style={{ fontWeight: 700, fontSize: 15 }}>
+                  {uploading ? 'Importation et catégorisation en cours...' : 'Glissez-déposez vos relevés PDF / CSV ici'}
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                  Compatible PDF Société Générale, PDF Revolut EUR & exports CSV (déduplication automatique)
+                </div>
+              </div>
+
+              {importStatus && (
+                <div style={{ marginTop: 10, padding: '10px 14px', borderRadius: 10, background: 'var(--success-soft)', color: 'var(--success)', fontSize: 13, fontWeight: 600 }}>
+                  {importStatus}
+                </div>
+              )}
+
+              <details style={{ marginTop: 12 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--muted)', fontWeight: 600 }}>
+                  Ou coller des lignes CSV manuellement
+                </summary>
+                <textarea
+                  className="textarea"
+                  style={{ marginTop: 8 }}
+                  rows={3}
+                  placeholder="01/12/2026 ; VIR RECU AKKODIS ; 2974,96"
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                />
+                <button className="btn btn-secondary" style={{ marginTop: 8 }} onClick={handleImportText} disabled={!importText.trim()}>
+                  <Upload size={15} /> Importer le texte
+                </button>
+              </details>
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0 }}>Ajouter une opération manuelle</h3>
               <form onSubmit={handleAddTx}>
                 <div className="form-row">
                   <input type="date" className="input" value={txDate} onChange={(e) => setTxDate(e.target.value)} required />
@@ -555,40 +747,29 @@ export default function App() {
                   </select>
                   <select className="select" value={txCat} onChange={(e) => setTxCat(e.target.value)}>
                     <option value="">Auto-catégorie</option>
-                    {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                    {CATEGORIES.map((c) => <option key={c} value={c}>{getCatMeta(c).icon} {c}</option>)}
                   </select>
                 </div>
                 <button className="btn btn-primary" type="submit"><Plus size={15} /> Ajouter</button>
               </form>
             </div>
 
-            <div className="card" style={{ marginBottom: 16 }}>
-              <h3 style={{ marginTop: 0 }}>Importer un relevé (CSV / Copier-coller)</h3>
-              <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 0 }}>
-                Format : <code>JJ/MM/AAAA ; Libellé ; Montant</code> (ex: <code>01/12/2026 ; VIR RECU AKKODIS ; 2974,96</code> ou <code>03/12/2026 ; Loyer Samir Dar ; -1050,00</code>)
-              </p>
-              <textarea
-                className="textarea"
-                rows={4}
-                placeholder="Collez ici vos lignes CSV..."
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-              />
-              <button className="btn btn-secondary" style={{ marginTop: 10 }} onClick={handleImport} disabled={!importText.trim()}>
-                <Upload size={15} /> Importer & Catégoriser
-              </button>
-            </div>
-
             <div className="card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 12, flexWrap: 'wrap' }}>
-                <h3 style={{ margin: 0 }}>Transactions ({filteredTx.length})</h3>
-                <input
-                  className="input"
-                  style={{ maxWidth: 260 }}
-                  placeholder="Rechercher..."
-                  value={searchQ}
-                  onChange={(e) => setSearchQ(e.target.value)}
-                />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 10, flexWrap: 'wrap' }}>
+                <h3 style={{ margin: 0 }}>Opérations ({filteredTx.length})</h3>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <select className="select" style={{ width: 190 }} value={filterCat} onChange={(e) => setFilterCat(e.target.value)}>
+                    <option value="">Toutes catégories</option>
+                    {CATEGORIES.map((c) => <option key={c} value={c}>{getCatMeta(c).icon} {c}</option>)}
+                  </select>
+                  <input
+                    className="input"
+                    style={{ width: 220 }}
+                    placeholder="Rechercher..."
+                    value={searchQ}
+                    onChange={(e) => setSearchQ(e.target.value)}
+                  />
+                </div>
               </div>
               <div className="table-wrap">
                 <table>
@@ -603,23 +784,30 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredTx.map((t) => (
-                      <tr key={t.id}>
-                        <td>{t.tx_date}</td>
-                        <td>{t.account_name}</td>
-                        <td>{t.label}</td>
-                        <td><span className="pill">{t.category}</span></td>
-                        <td className={t.tx_type === 'income' ? 'pos' : t.tx_type === 'expense' ? 'neg' : ''}>
-                          {t.tx_type === 'income' ? '+' : t.tx_type === 'expense' ? '-' : ''}
-                          {fmtEur(t.amount)}
-                        </td>
-                        <td>
-                          <button className="btn btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleDeleteTx(t.id)}>
-                            <Trash2 size={13} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredTx.map((t) => {
+                      const meta = getCatMeta(t.category);
+                      return (
+                        <tr key={t.id}>
+                          <td style={{ whiteSpace: 'nowrap' }}>{t.tx_date}</td>
+                          <td>{t.account_name}</td>
+                          <td>{t.label}</td>
+                          <td>
+                            <span className="cat-badge" style={{ background: `${meta.color}18`, color: meta.color }}>
+                              {meta.icon} {t.category}
+                            </span>
+                          </td>
+                          <td className={t.tx_type === 'income' ? 'pos' : t.tx_type === 'expense' ? 'neg' : ''} style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                            {t.tx_type === 'income' ? '+' : t.tx_type === 'expense' ? '-' : ''}
+                            {fmtEur(t.amount)}
+                          </td>
+                          <td>
+                            <button className="btn btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleDeleteTx(t.id)}>
+                              <Trash2 size={13} />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -636,7 +824,7 @@ export default function App() {
                   <div>
                     <strong>{a.name}</strong>
                     <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      {a.bank} · Découvert max {fmtEur(a.overdraft_limit)}
+                      {a.bank} · Découvert autorisé {fmtEur(a.overdraft_limit)}
                     </div>
                   </div>
                   <div className={a.current_balance >= 0 ? 'pos' : 'neg'} style={{ fontWeight: 700, fontSize: 16 }}>
@@ -658,23 +846,24 @@ export default function App() {
             <div className="card">
               <h3 style={{ marginTop: 0 }}>Budgets mensuels ({month})</h3>
               {summary?.budgets?.map((b) => {
+                const meta = getCatMeta(b.category);
                 const pct = b.monthly_limit > 0 ? Math.min(100, (b.spent / b.monthly_limit) * 100) : 0;
                 const over = b.spent > b.monthly_limit;
                 return (
                   <div key={b.id} style={{ marginBottom: 12 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-                      <span><strong>{b.category}</strong></span>
+                      <span>{meta.icon} <strong>{b.category}</strong></span>
                       <span className={over ? 'neg' : ''}>{fmtEur(b.spent)} / {fmtEur(b.monthly_limit)}</span>
                     </div>
                     <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${pct}%`, background: over ? 'var(--danger)' : 'var(--success)' }} />
+                      <div className="progress-fill" style={{ width: `${pct}%`, background: over ? 'var(--danger)' : meta.color }} />
                     </div>
                   </div>
                 );
               })}
               <form onSubmit={handleUpsertBudget} style={{ marginTop: 16, display: 'flex', gap: 8 }}>
                 <select className="select" value={budgetCat} onChange={(e) => setBudgetCat(e.target.value)}>
-                  {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                  {CATEGORIES.map((c) => <option key={c} value={c}>{getCatMeta(c).icon} {c}</option>)}
                 </select>
                 <input className="input" type="number" step="10" value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} />
                 <button className="btn btn-primary" type="submit">Définir</button>

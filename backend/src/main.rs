@@ -3,6 +3,7 @@ mod auth;
 mod budget;
 mod crypto;
 mod db;
+mod importer;
 mod llm;
 mod models;
 mod sync;
@@ -140,6 +141,7 @@ async fn main() {
         .route("/api/accounts/{id}", delete(budget::delete_account_handler))
         .route("/api/transactions", get(budget::list_transactions_handler).post(budget::create_transaction_handler))
         .route("/api/transactions/import", post(budget::import_transactions_handler))
+        .route("/api/transactions/import-file", post(budget::import_file_handler))
         .route("/api/transactions/{id}", delete(budget::delete_transaction_handler))
         .route("/api/summary", get(budget::summary_handler))
         .route("/api/budgets", post(budget::upsert_budget_handler))

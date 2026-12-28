@@ -19,7 +19,7 @@ RUN touch src/main.rs && cargo build --release
 # Stage 3: Runtime
 FROM debian:bookworm-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates curl poppler-utils && rm -rf /var/lib/apt/lists/*
 COPY --from=backend-builder /app/backend/target/release/oussamma_budget /app/oussamma_budget
 COPY --from=frontend-builder /app/frontend/dist /app/frontend_dist
 

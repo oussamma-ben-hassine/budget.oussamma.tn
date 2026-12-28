@@ -72,7 +72,9 @@ export interface SummaryData {
   income_total: number;
   expense_total: number;
   transfer_total: number;
+  recurring_total?: number;
   net_cashflow: number;
+  coach_tips?: string[];
   by_category: { category: string; amount: number }[];
   by_day: { date: string; amount: number }[];
   budgets: BudgetCategory[];

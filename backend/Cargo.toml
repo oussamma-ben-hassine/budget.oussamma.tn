@@ -6,7 +6,7 @@ authors = ["Oussama Ben Hassine <oussama@oussamma.tn>"]
 description = "budget.oussamma.tn — SmartBudget : Gestion des dépenses, import de relevés, budgets & analyse financière par IA, connecté au SSO & IA oussamma.tn"
 
 [dependencies]
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors", "trace", "compression-gzip"] }

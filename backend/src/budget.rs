@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -13,6 +13,7 @@ use serde_json::json;
 use crate::{
     auth::{api_error, db_err, ApiResult, AuthUser},
     db::AppState,
+    importer::{extract_pdf_layout_text, parse_statement_text, ParsedTx},
     llm::{call_llm, extract_json},
     models::{Account, AiInsightReport, BudgetCategory, Transaction},
     sync::resolve_ecosystem_config,
@@ -398,36 +399,66 @@ pub struct ImportStatementInput {
     pub use_ai: Option<bool>,
 }
 
-fn normalize_date_token(tok: &str) -> Option<String> {
-    let t = tok.trim();
-    if t.len() == 10 && &t[4..5] == "-" && &t[7..8] == "-" {
-        return Some(t.to_string());
+fn insert_parsed_transactions(
+    state: &AppState,
+    user_id: i64,
+    account_id: i64,
+    rows: &[ParsedTx],
+) -> Result<(usize, usize), (StatusCode, Json<serde_json::Value>)> {
+    let now = Utc::now().to_rfc3339();
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM accounts WHERE id = ?1 AND user_id = ?2",
+            params![account_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if exists.is_none() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Compte invalide."));
     }
-    if t.len() == 10 && &t[2..3] == "/" && &t[5..6] == "/" {
-        let d = &t[0..2];
-        let m = &t[3..5];
-        let y = &t[6..10];
-        if d.chars().all(|c| c.is_ascii_digit())
-            && m.chars().all(|c| c.is_ascii_digit())
-            && y.chars().all(|c| c.is_ascii_digit())
-        {
-            return Some(format!("{y}-{m}-{d}"));
-        }
-    }
-    None
-}
 
-fn parse_amount_token(tok: &str) -> Option<f64> {
-    let clean = tok
-        .trim()
-        .replace('€', "")
-        .replace(' ', "")
-        .replace('\u{a0}', "")
-        .replace(',', ".");
-    if clean.is_empty() {
-        return None;
+    let mut inserted = 0usize;
+    let mut skipped = 0usize;
+    for r in rows {
+        let dup: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM transactions
+                 WHERE user_id = ?1 AND account_id = ?2 AND tx_date = ?3 AND label = ?4 AND ABS(amount - ?5) < 0.005 AND tx_type = ?6
+                 LIMIT 1",
+                params![user_id, account_id, r.tx_date, r.label, r.amount, r.tx_type],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if dup.is_some() {
+            skipped += 1;
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, is_recurring, notes, created_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                user_id,
+                account_id,
+                r.tx_date,
+                r.label,
+                r.category,
+                r.tx_type,
+                r.amount,
+                if r.is_recurring { 1 } else { 0 },
+                r.notes,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        inserted += 1;
     }
-    clean.parse::<f64>().ok()
+    Ok((inserted, skipped))
 }
 
 pub async fn import_transactions_handler(
@@ -438,96 +469,79 @@ pub async fn import_transactions_handler(
     if input.raw_text.trim().is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "Texte ou CSV vide."));
     }
-
-    // Parse CSV or semi-structured lines: Date;Libelle;Montant or Date,Libelle,Debit,Credit
-    let mut parsed_rows: Vec<(String, String, f64, &'static str)> = Vec::new();
-    for line in input.raw_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.to_lowercase().starts_with("date") {
-            continue;
-        }
-        let sep = if trimmed.contains(';') {
-            ';'
-        } else if trimmed.contains('\t') {
-            '\t'
-        } else {
-            ','
-        };
-        let parts: Vec<&str> = trimmed.split(sep).map(|s| s.trim().trim_matches('"')).collect();
-        if parts.len() >= 3 {
-            if let Some(iso_date) = normalize_date_token(parts[0]) {
-                let label = parts[1].to_string();
-                if parts.len() >= 4 {
-                    let deb = parse_amount_token(parts[2]).unwrap_or(0.0).abs();
-                    let cred = parse_amount_token(parts[3]).unwrap_or(0.0).abs();
-                    if deb > 0.0 {
-                        parsed_rows.push((iso_date, label, deb, "expense"));
-                        continue;
-                    } else if cred > 0.0 {
-                        parsed_rows.push((iso_date, label, cred, "income"));
-                        continue;
-                    }
-                }
-                if let Some(amt) = parse_amount_token(parts[2]) {
-                    let ttype = if amt < 0.0 { "expense" } else { "income" };
-                    parsed_rows.push((iso_date, label, amt.abs(), ttype));
-                }
-            }
-        }
-    }
-
+    let parsed_rows = parse_statement_text(&input.raw_text);
     if parsed_rows.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "Aucune ligne valide détectée. Format attendu : Date (JJ/MM/AAAA ou AAAA-MM-JJ) ; Libellé ; Montant",
+            "Aucune ligne valide détectée. Format attendu : Date ; Libellé ; Montant (ou relevé SG / Revolut).",
         ));
     }
-
-    let now = Utc::now().to_rfc3339();
-    let mut inserted = 0usize;
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM accounts WHERE id = ?1 AND user_id = ?2",
-                params![input.account_id, auth.user.id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if exists.is_none() {
-            return Err(api_error(StatusCode::BAD_REQUEST, "Compte invalide."));
-        }
-
-        for (d, label, amt, hint) in &parsed_rows {
-            let (cat, ttype, is_rec) = auto_categorize(label, Some(hint));
-            conn.execute(
-                "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, is_recurring, notes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, 'Import', ?9)",
-                params![
-                    auth.user.id,
-                    input.account_id,
-                    d,
-                    label,
-                    cat,
-                    ttype,
-                    amt,
-                    if is_rec { 1 } else { 0 },
-                    now
-                ],
-            )
-            .map_err(db_err)?;
-            inserted += 1;
-        }
-    }
-
+    let (inserted, skipped) =
+        insert_parsed_transactions(&state, auth.user.id, input.account_id, &parsed_rows)?;
     Ok(Json(json!({
         "ok": true,
         "imported": inserted,
+        "skipped": skipped,
         "used_ai": input.use_ai.unwrap_or(false)
+    })))
+}
+
+pub async fn import_file_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    mut multipart: Multipart,
+) -> ApiResult<serde_json::Value> {
+    let mut account_id: Option<i64> = None;
+    let mut file_name = String::new();
+    let mut file_bytes: Vec<u8> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("Erreur upload : {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "account_id" {
+            let txt = field.text().await.unwrap_or_default();
+            account_id = txt.trim().parse::<i64>().ok();
+        } else if name == "file" {
+            file_name = field.file_name().unwrap_or("releve").to_string();
+            file_bytes = field
+                .bytes()
+                .await
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("Lecture fichier : {e}")))?
+                .to_vec();
+        }
+    }
+
+    let aid = account_id.ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "account_id manquant."))?;
+    if file_bytes.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Fichier vide."));
+    }
+
+    let is_pdf = file_name.to_lowercase().ends_with(".pdf") || file_bytes.starts_with(b"%PDF");
+    let text = if is_pdf {
+        extract_pdf_layout_text(&file_bytes)
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?
+    } else {
+        String::from_utf8_lossy(&file_bytes).to_string()
+    };
+
+    let parsed_rows = parse_statement_text(&text);
+    if parsed_rows.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Aucune opération reconnue dans ce fichier. Formats supportés : Relevés PDF Société Générale, Relevés PDF Revolut EUR, CSV bancaires.",
+        ));
+    }
+
+    let (inserted, skipped) = insert_parsed_transactions(&state, auth.user.id, aid, &parsed_rows)?;
+    Ok(Json(json!({
+        "ok": true,
+        "file": file_name,
+        "detected": parsed_rows.len(),
+        "imported": inserted,
+        "skipped": skipped
     })))
 }
 
@@ -611,6 +625,27 @@ pub async fn summary_handler(
         .flatten()
         .collect();
 
+    let recurring_total: f64 = ["Logement", "Énergie", "Assurances", "Télécom", "Abonnements"]
+        .iter()
+        .filter_map(|c| by_category.get(*c))
+        .sum();
+    let mut coach_tips: Vec<String> = Vec::new();
+    if let Some(fees) = by_category.get("Frais bancaires") {
+        if *fees > 15.0 {
+            coach_tips.push(format!("Frais bancaires détectés ({fees:.2} €) — surveillez les dates de prélèvement pour éviter les commissions."));
+        }
+    }
+    if let Some(bnpl) = by_category.get("Paiement 4X") {
+        if *bnpl > 40.0 {
+            coach_tips.push(format!("Paiement 4X cumulé ({bnpl:.2} €) — impacte le reste à vivre du début de mois."));
+        }
+    }
+    if let Some(tnd) = by_category.get("Retraits Tunisie") {
+        if *tnd > 250.0 {
+            coach_tips.push(format!("Retraits DAB Tunisie ({tnd:.2} €) — regroupez vos retraits pour économiser les 13–15 TND de frais fixes."));
+        }
+    }
+
     let mut cat_vec: Vec<serde_json::Value> = by_category
         .into_iter()
         .map(|(k, v)| json!({ "category": k, "amount": (v * 100.0).round() / 100.0 }))
@@ -634,7 +669,9 @@ pub async fn summary_handler(
         "income_total": (income_total * 100.0).round() / 100.0,
         "expense_total": (expense_total * 100.0).round() / 100.0,
         "transfer_total": (transfer_total * 100.0).round() / 100.0,
+        "recurring_total": (recurring_total * 100.0).round() / 100.0,
         "net_cashflow": ((income_total - expense_total) * 100.0).round() / 100.0,
+        "coach_tips": coach_tips,
         "by_category": cat_vec,
         "by_day": day_vec,
         "budgets": budgets
