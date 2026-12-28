@@ -142,6 +142,8 @@ async fn main() {
         .route("/api/transactions", get(budget::list_transactions_handler).post(budget::create_transaction_handler))
         .route("/api/transactions/import", post(budget::import_transactions_handler))
         .route("/api/transactions/import-file", post(budget::import_file_handler))
+        .route("/api/transactions/reclassify", post(budget::reclassify_transactions_handler))
+        .route("/api/transactions/reset", post(budget::reset_transactions_handler))
         .route("/api/transactions/{id}", delete(budget::delete_transaction_handler))
         .route("/api/summary", get(budget::summary_handler))
         .route("/api/budgets", post(budget::upsert_budget_handler))

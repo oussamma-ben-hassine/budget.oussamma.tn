@@ -764,11 +764,31 @@ export default function App() {
                   </select>
                   <input
                     className="input"
-                    style={{ width: 220 }}
+                    style={{ width: 200 }}
                     placeholder="Rechercher..."
                     value={searchQ}
                     onChange={(e) => setSearchQ(e.target.value)}
                   />
+                  <button
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      await apiFetch('/api/transactions/reclassify', { method: 'POST' });
+                      await refreshData(month);
+                    }}
+                    title="Recatégoriser toutes les opérations"
+                  >
+                    <RefreshCw size={14} /> Recatégoriser
+                  </button>
+                  <button
+                    className="btn btn-danger"
+                    onClick={async () => {
+                      if (!confirm('Supprimer toutes vos opérations pour réimporter proprement ?')) return;
+                      await apiFetch('/api/transactions/reset', { method: 'POST' });
+                      await refreshData(month);
+                    }}
+                  >
+                    <Trash2 size={14} /> Tout effacer
+                  </button>
                 </div>
               </div>
               <div className="table-wrap">

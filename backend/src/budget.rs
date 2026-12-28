@@ -21,13 +21,24 @@ use crate::{
 
 pub fn auto_categorize(label: &str, tx_type_hint: Option<&str>) -> (&'static str, &'static str, bool) {
     let low = label.to_lowercase();
-    if low.contains("revolut") && (low.contains("vir") || low.contains("transf") || low.contains("8417") || low.contains("oussama ben hassine")) {
-        return ("Transfert interne", "transfer", false);
-    }
     if low.contains("pocket") {
         return ("Transfert interne", "transfer", false);
     }
-    if low.contains("salaire") || low.contains("akkodis") || low.contains("paie") {
+    if (low.contains("revolut") || low.contains("bq revo") || low.contains("revof"))
+        && (low.contains("vir") || low.contains("transf") || low.contains("8417") || low.contains("oussama ben hassine"))
+    {
+        return ("Transfert interne", "transfer", false);
+    }
+    if low.contains("paiement envoyé par m. oussama ben hassine")
+        || low.contains("fr7630003040330005015833025")
+        || low.contains("recharge via *8417")
+    {
+        return ("Transfert interne", "transfer", false);
+    }
+    if low.contains("paiement 4x") {
+        return ("Paiement 4X", "expense", false);
+    }
+    if low.contains("salaire") || low.contains("akkodis") {
         return ("Salaire", "income", true);
     }
     if low.contains("loyer") || low.contains("samir dar") {
@@ -45,9 +56,6 @@ pub fn auto_categorize(label: &str, tx_type_hint: Option<&str>) -> (&'static str
     if low.contains("commission d'intervention") || low.contains("lettre info") || low.contains("sobrio") || low.contains("frais d'abonnement") || low.contains("agios") {
         return ("Frais bancaires", "expense", false);
     }
-    if low.contains("paiement 4x") {
-        return ("Paiement 4X", "expense", false);
-    }
     if low.contains("tnd") || low.contains("borj louzi") || low.contains("soukra") {
         return ("Retraits Tunisie", "expense", false);
     }
@@ -60,10 +68,10 @@ pub fn auto_categorize(label: &str, tx_type_hint: Option<&str>) -> (&'static str
     if low.contains("lidl") || low.contains("ab bazar") || low.contains("halles") || low.contains("msa") || low.contains("carrefour") || low.contains("auchan") || low.contains("leclerc") || low.contains("franprix") || low.contains("boulangerie") || low.contains("epi d'or") || low.contains("delices mell") {
         return ("Courses", "expense", false);
     }
-    if low.contains("deliveroo") || low.contains("uber eat") || low.contains("sodexo") || low.contains("cafe") || low.contains("café") || low.contains("crepe") || low.contains("trattoria") || low.contains("honest greens") || low.contains("paradis du fruit") || low.contains("il naturale") || low.contains("cook") || low.contains("jasmin") || low.contains("marina") || low.contains("q102") || low.contains("magma") || low.contains("chapaty") {
+    if low.contains("deliveroo") || low.contains("uber eat") || low.contains("sodexo") || low.contains("edenred") || low.contains("tacos") || low.contains("alipa") || low.contains("soleil du jardin") || low.contains("cafe") || low.contains("café") || low.contains("crepe") || low.contains("trattoria") || low.contains("honest greens") || low.contains("paradis du fruit") || low.contains("il naturale") || low.contains("cook") || low.contains("jasmin") || low.contains("marina") || low.contains("q102") || low.contains("magma") || low.contains("chapaty") {
         return ("Restauration", "expense", false);
     }
-    if low.contains("franconville fitness") || low.contains("on air") || low.contains("padel") || low.contains("decathlon") || low.contains("anybuddy") || low.contains("helloasso") {
+    if low.contains("franconville fitness") || low.contains("on air") || low.contains("padel") || low.contains("playtomic") || low.contains("decathlon") || low.contains("anybuddy") || low.contains("helloasso") || low.contains("gazelle events") || low.contains("le loft") || low.contains("villa marquise") {
         return ("Sport & Loisirs", "expense", false);
     }
     if low.contains("google") || low.contains("ovh") || low.contains("netflix") || low.contains("spotify") || low.contains("apple") || low.contains("openai") {
@@ -392,6 +400,52 @@ pub async fn delete_transaction_handler(
     Ok(Json(json!({ "ok": true })))
 }
 
+pub async fn reclassify_transactions_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<serde_json::Value> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let mut stmt = conn
+        .prepare("SELECT id, label, tx_type FROM transactions WHERE user_id = ?1")
+        .map_err(db_err)?;
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map(params![auth.user.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(db_err)?
+        .flatten()
+        .collect();
+    drop(stmt);
+
+    let mut updated = 0usize;
+    for (id, label, ttype) in rows {
+        let hint = if ttype == "income" { "income" } else { "expense" };
+        let (cat, new_type, is_rec) = auto_categorize(&label, Some(hint));
+        conn.execute(
+            "UPDATE transactions SET category = ?1, tx_type = ?2, is_recurring = ?3 WHERE id = ?4 AND user_id = ?5",
+            params![cat, new_type, if is_rec { 1 } else { 0 }, id, auth.user.id],
+        )
+        .map_err(db_err)?;
+        updated += 1;
+    }
+    Ok(Json(json!({ "ok": true, "updated": updated })))
+}
+
+pub async fn reset_transactions_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<serde_json::Value> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let deleted = conn
+        .execute("DELETE FROM transactions WHERE user_id = ?1", params![auth.user.id])
+        .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ImportStatementInput {
     pub account_id: i64,
@@ -535,10 +589,34 @@ pub async fn import_file_handler(
         ));
     }
 
-    let (inserted, skipped) = insert_parsed_transactions(&state, auth.user.id, aid, &parsed_rows)?;
+    let mut target_aid = aid;
+    if let Ok(conn) = state.db.lock() {
+        let bank_hint = if text.contains("Revolut") && text.contains("Transactions du compte") {
+            Some("revolut")
+        } else if text.contains("SOCIETE GENERALE") || text.contains("RELEVÉ DES OPÉRATIONS") {
+            Some("générale")
+        } else {
+            None
+        };
+        if let Some(hint) = bank_hint {
+            if let Ok(Some(matched_id)) = conn
+                .query_row(
+                    "SELECT id FROM accounts WHERE user_id = ?1 AND (LOWER(bank) LIKE ?2 OR LOWER(name) LIKE ?2) LIMIT 1",
+                    params![auth.user.id, format!("%{hint}%")],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                target_aid = matched_id;
+            }
+        }
+    }
+
+    let (inserted, skipped) = insert_parsed_transactions(&state, auth.user.id, target_aid, &parsed_rows)?;
     Ok(Json(json!({
         "ok": true,
         "file": file_name,
+        "account_id": target_aid,
         "detected": parsed_rows.len(),
         "imported": inserted,
         "skipped": skipped
