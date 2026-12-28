@@ -1013,16 +1013,20 @@ pub async fn list_chat_handler(
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, role, content, created_at FROM ai_chat_messages WHERE user_id = ?1 ORDER BY id ASC LIMIT 60",
+            "SELECT id, role, content, actions_json, created_at FROM ai_chat_messages WHERE user_id = ?1 ORDER BY id ASC LIMIT 60",
         )
         .map_err(db_err)?;
     let rows = stmt
         .query_map(params![auth.user.id], |r| {
+            let actions_str: String = r.get(3)?;
+            let actions: serde_json::Value =
+                serde_json::from_str(&actions_str).unwrap_or_else(|_| json!([]));
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "role": r.get::<_, String>(1)?,
                 "content": r.get::<_, String>(2)?,
-                "created_at": r.get::<_, String>(3)?,
+                "actions": actions,
+                "created_at": r.get::<_, String>(4)?,
             }))
         })
         .map_err(db_err)?

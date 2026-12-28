@@ -1,4 +1,5 @@
 mod admin;
+mod agent;
 mod auth;
 mod budget;
 mod crypto;
@@ -149,7 +150,20 @@ async fn main() {
         .route("/api/budgets", post(budget::upsert_budget_handler))
         .route("/api/ai/analyze", post(budget::ai_analyze_handler))
         .route("/api/ai/reports", get(budget::list_ai_reports_handler))
-        .route("/api/ai/chat", get(budget::list_chat_handler).post(budget::chat_handler))
+        .route(
+            "/api/ai/chat",
+            get(budget::list_chat_handler)
+                .post(agent::agent_chat_handler)
+                .delete(agent::agent_clear_chat_handler),
+        )
+        .route(
+            "/api/agent/chat",
+            get(budget::list_chat_handler)
+                .post(agent::agent_chat_handler)
+                .delete(agent::agent_clear_chat_handler),
+        )
+        .route("/api/agent/alerts", get(agent::agent_alerts_handler))
+        .route("/api/agent/parse-receipt", post(agent::parse_receipt_handler))
         .route("/api/admin/sso", get(admin::get_admin_sso_handler).put(admin::update_admin_sso_handler))
         .route("/api/admin/sync", post(sync::force_sync_handler))
         .route("/download/apk", get(apk_download_handler))

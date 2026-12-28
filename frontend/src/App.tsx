@@ -17,10 +17,14 @@ import {
   List,
   FileText,
   CreditCard,
+  Bot,
+  Camera,
+  CheckCircle2,
 } from 'lucide-react';
 import { apiFetch, apiUploadFile, getToken, setToken, startSsoLogin } from './api';
 import type {
   Account,
+  AgentAlert,
   AiInsightReport,
   BootstrapData,
   ChatMessage,
@@ -112,7 +116,7 @@ export default function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<'dashboard' | 'transactions' | 'budgets' | 'ai' | 'admin'>('dashboard');
+  const [tab, setTab] = useState<'dashboard' | 'transactions' | 'budgets' | 'ai' | 'admin'>('ai');
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
 
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -120,8 +124,11 @@ export default function App() {
   const [summary, setSummary] = useState<SummaryData | null>(null);
   const [reports, setReports] = useState<AiInsightReport[]>([]);
   const [chatMsgs, setChatMsgs] = useState<ChatMessage[]>([]);
+  const [alerts, setAlerts] = useState<AgentAlert[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [importStatus, setImportStatus] = useState('');
+  const [receiptStatus, setReceiptStatus] = useState('');
+  const receiptInputRef = useRef<HTMLInputElement | null>(null);
 
   const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [txAccountId, setTxAccountId] = useState<number>(0);
@@ -187,12 +194,13 @@ export default function App() {
   }
 
   async function refreshData(targetMonth: string) {
-    const [accs, txs, sum, reps, chats] = await Promise.all([
+    const [accs, txs, sum, reps, chats, alertRes] = await Promise.all([
       apiFetch<Account[]>('/api/accounts'),
       apiFetch<Transaction[]>(`/api/transactions?month=${encodeURIComponent(targetMonth)}`),
       apiFetch<SummaryData>(`/api/summary?month=${encodeURIComponent(targetMonth)}`),
       apiFetch<AiInsightReport[]>('/api/ai/reports'),
-      apiFetch<ChatMessage[]>('/api/ai/chat'),
+      apiFetch<ChatMessage[]>('/api/agent/chat'),
+      apiFetch<{ alerts: AgentAlert[] }>(`/api/agent/alerts?month=${encodeURIComponent(targetMonth)}`).catch(() => ({ alerts: [] })),
     ]);
     setAccounts(accs);
     if (accs.length > 0 && txAccountId === 0) setTxAccountId(accs[0].id);
@@ -200,6 +208,7 @@ export default function App() {
     setSummary(sum);
     setReports(reps);
     setChatMsgs(chats);
+    setAlerts(alertRes.alerts || []);
   }
 
   useEffect(() => {
@@ -346,14 +355,14 @@ export default function App() {
     }
   }
 
-  async function handleSendChat(e: React.FormEvent) {
-    e.preventDefault();
-    if (!chatInput.trim()) return;
+  async function sendPrompt(text: string) {
+    if (!text.trim()) return;
     setAiBusy(true);
+    setErrorMsg('');
     try {
-      await apiFetch('/api/ai/chat', {
+      await apiFetch('/api/agent/chat', {
         method: 'POST',
-        body: JSON.stringify({ message: chatInput, month }),
+        body: JSON.stringify({ message: text, month }),
       });
       setChatInput('');
       await refreshData(month);
@@ -361,6 +370,53 @@ export default function App() {
       setErrorMsg(e.message);
     } finally {
       setAiBusy(false);
+    }
+  }
+
+  async function handleSendChat(e: React.FormEvent) {
+    e.preventDefault();
+    await sendPrompt(chatInput);
+  }
+
+  async function handleClearChat() {
+    setAiBusy(true);
+    try {
+      await apiFetch('/api/agent/chat', { method: 'DELETE' });
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleReceiptUpload(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    setAiBusy(true);
+    setErrorMsg('');
+    setReceiptStatus('');
+    try {
+      let totalImp = 0;
+      let totalSkip = 0;
+      for (const file of Array.from(files)) {
+        const fd = new FormData();
+        fd.append('account_id', String(txAccountId || accounts[0]?.id || 0));
+        fd.append('auto_save', 'true');
+        fd.append('file', file);
+        const res = await apiUploadFile<{ imported: number; skipped: number; source: string }>(
+          '/api/agent/parse-receipt',
+          fd
+        );
+        totalImp += res.imported;
+        totalSkip += res.skipped;
+      }
+      setReceiptStatus(`Analyse IA terminée : ${totalImp} opération(s) ajoutée(s), ${totalSkip} doublon(s) ignoré(s).`);
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setAiBusy(false);
+      if (receiptInputRef.current) receiptInputRef.current.value = '';
     }
   }
 
@@ -479,14 +535,20 @@ export default function App() {
             <Wallet size={18} />
           </div>
           <div>
-            <div>SmartBudget</div>
+            <div>SmartBudget · Agent IA</div>
             <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 500 }}>
-              budget.oussamma.tn · {bootstrap?.ai_enabled ? `IA ${bootstrap.ai_provider}` : 'Coach Financier'}
+              budget.oussamma.tn ·{' '}
+              {bootstrap?.ai_enabled
+                ? `IA ${bootstrap.ai_provider} (${bootstrap.ai_model || 'auto'})`
+                : 'Sync IA oussamma.tn'}
             </div>
           </div>
         </div>
 
         <nav className="nav-tabs">
+          <button className={`tab-btn ${tab === 'ai' ? 'active' : ''}`} onClick={() => setTab('ai')}>
+            <Bot size={15} /> Agent IA
+          </button>
           <button className={`tab-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => setTab('dashboard')}>
             <PieChart size={15} /> Synthèse
           </button>
@@ -495,9 +557,6 @@ export default function App() {
           </button>
           <button className={`tab-btn ${tab === 'budgets' ? 'active' : ''}`} onClick={() => setTab('budgets')}>
             <CreditCard size={15} /> Comptes & Budgets
-          </button>
-          <button className={`tab-btn ${tab === 'ai' ? 'active' : ''}`} onClick={() => setTab('ai')}>
-            <Sparkles size={15} /> Coach IA
           </button>
           {(user.role === 'super-admin' || user.role === 'admin') && (
             <button
@@ -895,46 +954,112 @@ export default function App() {
         {tab === 'ai' && (
           <div className="grid-2">
             <div className="card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                <h3 style={{ margin: 0 }}>Audit financier IA ({month})</h3>
-                <button className="btn btn-primary" onClick={handleRunAiAnalyze} disabled={aiBusy}>
-                  <Sparkles size={15} /> {aiBusy ? 'Analyse en cours...' : 'Générer rapport IA'}
-                </button>
-              </div>
-              {reports.map((r) => (
-                <div key={r.id} style={{ padding: 14, background: 'var(--surface-2)', borderRadius: 12, marginBottom: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                    <strong>Mois {r.month}</strong>
-                    <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-                      Score {r.score}/100
-                    </span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                <div>
+                  <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Bot size={18} /> Agent Dépenses IA
+                  </h3>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+                    {bootstrap?.ai_enabled
+                      ? `Connecté à oussamma.tn · ${bootstrap.ai_provider} (${bootstrap.ai_model || 'auto'})`
+                      : bootstrap?.ecosystem_source || 'Synchronisation oussamma.tn'}
                   </div>
-                  <p style={{ fontSize: 13, margin: '6px 0' }}>{r.summary}</p>
-                  {r.report_json?.recommendations?.length ? (
-                    <ul style={{ fontSize: 13, paddingLeft: 18, margin: '8px 0 0' }}>
-                      {r.report_json.recommendations.map((rec, idx) => <li key={idx}>{rec}</li>)}
-                    </ul>
-                  ) : null}
                 </div>
-              ))}
-            </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    ref={receiptInputRef}
+                    type="file"
+                    accept="image/*,.pdf,.csv,.txt"
+                    multiple
+                    style={{ display: 'none' }}
+                    onChange={(e) => handleReceiptUpload(e.target.files)}
+                  />
+                  <button
+                    className="btn btn-secondary"
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={() => receiptInputRef.current?.click()}
+                    title="Scanner un ticket (photo) ou importer un relevé PDF/CSV"
+                  >
+                    <Camera size={15} /> Ticket / PDF
+                  </button>
+                  {chatMsgs.length > 0 && (
+                    <button
+                      className="btn btn-secondary"
+                      type="button"
+                      disabled={aiBusy}
+                      onClick={handleClearChat}
+                      title="Effacer la conversation"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+              </div>
 
-            <div className="card">
-              <h3 style={{ marginTop: 0 }}>Conseiller Budget IA (oussamma.tn)</h3>
+              {receiptStatus && (
+                <div className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)', marginBottom: 10, display: 'block' }}>
+                  {receiptStatus}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+                {[
+                  "J'ai dépensé 24,50€ chez Carrefour",
+                  'Fixe un budget Courses de 400€',
+                  'Analyse mes dépenses du mois',
+                  'Où puis-je économiser ?',
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: 12, padding: '4px 10px' }}
+                    disabled={aiBusy}
+                    onClick={() => sendPrompt(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+
               <div className="chat-box">
                 {chatMsgs.length === 0 && (
                   <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                    Posez une question sur vos dépenses, votre découvert ou vos abonnements...
+                    Dites-moi ce que vous avez dépensé, demandez un budget, ou importez un ticket/relevé PDF. L'agent agit directement sur vos comptes.
                   </div>
                 )}
                 {chatMsgs.map((m) => (
-                  <div key={m.id} className={`chat-msg ${m.role}`}>{m.content}</div>
+                  <div key={m.id} className={`chat-msg ${m.role}`}>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{m.content}</div>
+                    {m.actions && m.actions.length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                        {m.actions.map((act, i) => (
+                          <span
+                            key={i}
+                            className="pill"
+                            style={{
+                              fontSize: 11,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              background: act.ok ? 'var(--accent-soft)' : 'var(--danger-soft)',
+                              color: act.ok ? 'var(--accent)' : 'var(--danger)',
+                            }}
+                          >
+                            <CheckCircle2 size={12} /> {act.summary}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 ))}
               </div>
+
               <form onSubmit={handleSendChat} style={{ display: 'flex', gap: 8 }}>
                 <input
                   className="input"
-                  placeholder="Ex: Comment réduire mes frais bancaires ?"
+                  placeholder="Ex: J'ai payé 18€ de resto ce midi, ou Analyse mes dépenses..."
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
                 />
@@ -942,6 +1067,86 @@ export default function App() {
                   <Send size={15} />
                 </button>
               </form>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div className="card">
+                <h3 style={{ marginTop: 0, marginBottom: 10 }}>Situation & Alertes ({month})</h3>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10, marginBottom: 12 }}>
+                  <div style={{ padding: 10, background: 'var(--surface-2)', borderRadius: 10 }}>
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>Revenus</div>
+                    <div className="pos" style={{ fontWeight: 700, fontSize: 15 }}>
+                      {fmtEur(summary?.income_total || 0)}
+                    </div>
+                  </div>
+                  <div style={{ padding: 10, background: 'var(--surface-2)', borderRadius: 10 }}>
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>Dépenses</div>
+                    <div className="neg" style={{ fontWeight: 700, fontSize: 15 }}>
+                      {fmtEur(summary?.expense_total || 0)}
+                    </div>
+                  </div>
+                  <div style={{ padding: 10, background: 'var(--surface-2)', borderRadius: 10 }}>
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>Solde net</div>
+                    <div className={(summary?.net_cashflow || 0) >= 0 ? 'pos' : 'neg'} style={{ fontWeight: 700, fontSize: 15 }}>
+                      {fmtEur(summary?.net_cashflow || 0)}
+                    </div>
+                  </div>
+                </div>
+
+                {alerts.length === 0 ? (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                    Aucune alerte critique détectée pour {month}.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {alerts.map((al, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          fontSize: 13,
+                          background: al.level === 'danger' ? 'var(--danger-soft)' : 'var(--surface-2)',
+                          borderLeft: `3px solid ${al.level === 'danger' ? 'var(--danger)' : al.level === 'warning' ? '#F59E0B' : 'var(--accent)'}`,
+                        }}
+                      >
+                        <strong>{al.title}</strong>
+                        <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{al.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                  <h3 style={{ margin: 0 }}>Audit financier IA ({month})</h3>
+                  <button className="btn btn-primary" onClick={handleRunAiAnalyze} disabled={aiBusy}>
+                    <Sparkles size={15} /> {aiBusy ? 'Analyse...' : 'Générer rapport'}
+                  </button>
+                </div>
+                {reports.length === 0 && (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                    Cliquez sur « Générer rapport » pour obtenir un score santé financière et un plan d'économies.
+                  </div>
+                )}
+                {reports.slice(0, 3).map((r) => (
+                  <div key={r.id} style={{ padding: 14, background: 'var(--surface-2)', borderRadius: 12, marginBottom: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                      <strong>Mois {r.month}</strong>
+                      <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                        Score {r.score}/100
+                      </span>
+                    </div>
+                    <p style={{ fontSize: 13, margin: '6px 0' }}>{r.summary}</p>
+                    {r.report_json?.recommendations?.length ? (
+                      <ul style={{ fontSize: 13, paddingLeft: 18, margin: '8px 0 0' }}>
+                        {r.report_json.recommendations.map((rec, idx) => <li key={idx}>{rec}</li>)}
+                      </ul>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}
