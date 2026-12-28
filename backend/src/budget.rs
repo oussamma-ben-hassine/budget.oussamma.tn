@@ -1,0 +1,1008 @@
+use std::collections::HashMap;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    auth::{api_error, db_err, ApiResult, AuthUser},
+    db::AppState,
+    llm::{call_llm, extract_json},
+    models::{Account, AiInsightReport, BudgetCategory, Transaction},
+    sync::resolve_ecosystem_config,
+};
+
+pub fn auto_categorize(label: &str, tx_type_hint: Option<&str>) -> (&'static str, &'static str, bool) {
+    let low = label.to_lowercase();
+    if low.contains("revolut") && (low.contains("vir") || low.contains("transf") || low.contains("8417") || low.contains("oussama ben hassine")) {
+        return ("Transfert interne", "transfer", false);
+    }
+    if low.contains("pocket") {
+        return ("Transfert interne", "transfer", false);
+    }
+    if low.contains("salaire") || low.contains("akkodis") || low.contains("paie") {
+        return ("Salaire", "income", true);
+    }
+    if low.contains("loyer") || low.contains("samir dar") {
+        return ("Logement", "expense", true);
+    }
+    if low.contains("totalenergies") && (low.contains("electricite") || low.contains("gaz") || low.contains("prlv") || low.contains("prelevement")) {
+        return ("Énergie", "expense", true);
+    }
+    if low.contains("avanssur") || low.contains("direct assurance") || low.contains("lolivier") || low.contains("sogecap") || low.contains("assurance") {
+        return ("Assurances", "expense", true);
+    }
+    if low.contains("free mobile") || low.contains("free telecom") || low.contains("bouygues") || low.contains("orange") || low.contains("sfr") {
+        return ("Télécom", "expense", true);
+    }
+    if low.contains("commission d'intervention") || low.contains("lettre info") || low.contains("sobrio") || low.contains("frais d'abonnement") || low.contains("agios") {
+        return ("Frais bancaires", "expense", false);
+    }
+    if low.contains("paiement 4x") {
+        return ("Paiement 4X", "expense", false);
+    }
+    if low.contains("tnd") || low.contains("borj louzi") || low.contains("soukra") {
+        return ("Retraits Tunisie", "expense", false);
+    }
+    if low.contains("retrait dab") || low.contains("retrait d'espèces") {
+        return ("Retraits DAB", "expense", false);
+    }
+    if low.contains("esso") || low.contains("relais") || low.contains("sanef") || low.contains("idfm") || low.contains("ratp") || low.contains("sncf") || low.contains("easypark") || low.contains("indigo") || low.contains("total") {
+        return ("Transport", "expense", false);
+    }
+    if low.contains("lidl") || low.contains("ab bazar") || low.contains("halles") || low.contains("msa") || low.contains("carrefour") || low.contains("auchan") || low.contains("leclerc") || low.contains("franprix") || low.contains("boulangerie") || low.contains("epi d'or") || low.contains("delices mell") {
+        return ("Courses", "expense", false);
+    }
+    if low.contains("deliveroo") || low.contains("uber eat") || low.contains("sodexo") || low.contains("cafe") || low.contains("café") || low.contains("crepe") || low.contains("trattoria") || low.contains("honest greens") || low.contains("paradis du fruit") || low.contains("il naturale") || low.contains("cook") || low.contains("jasmin") || low.contains("marina") || low.contains("q102") || low.contains("magma") || low.contains("chapaty") {
+        return ("Restauration", "expense", false);
+    }
+    if low.contains("franconville fitness") || low.contains("on air") || low.contains("padel") || low.contains("decathlon") || low.contains("anybuddy") || low.contains("helloasso") {
+        return ("Sport & Loisirs", "expense", false);
+    }
+    if low.contains("google") || low.contains("ovh") || low.contains("netflix") || low.contains("spotify") || low.contains("apple") || low.contains("openai") {
+        return ("Abonnements", "expense", true);
+    }
+    if let Some(t) = tx_type_hint {
+        if t == "income" {
+            return ("Remboursements & Revenus", "income", false);
+        }
+    }
+    ("Divers", "expense", false)
+}
+
+pub async fn list_accounts_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Vec<Account>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.user_id, a.name, a.bank, a.account_type, a.currency, a.initial_balance, a.overdraft_limit, a.created_at,
+                    COALESCE((SELECT SUM(CASE WHEN t.tx_type = 'income' THEN t.amount WHEN t.tx_type = 'expense' THEN -t.amount ELSE 0 END) FROM transactions t WHERE t.account_id = a.id), 0.0)
+             FROM accounts a WHERE a.user_id = ?1 ORDER BY a.id ASC",
+        )
+        .map_err(db_err)?;
+
+    let list = stmt
+        .query_map(params![auth.user.id], |r| {
+            let init_bal: f64 = r.get(6)?;
+            let delta: f64 = r.get(9)?;
+            Ok(Account {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                name: r.get(2)?,
+                bank: r.get(3)?,
+                account_type: r.get(4)?,
+                currency: r.get(5)?,
+                initial_balance: init_bal,
+                current_balance: ((init_bal + delta) * 100.0).round() / 100.0,
+                overdraft_limit: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })
+        .map_err(db_err)?
+        .flatten()
+        .collect();
+    Ok(Json(list))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAccountInput {
+    pub name: String,
+    pub bank: Option<String>,
+    pub account_type: Option<String>,
+    pub currency: Option<String>,
+    pub initial_balance: Option<f64>,
+    pub overdraft_limit: Option<f64>,
+}
+
+pub async fn create_account_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<CreateAccountInput>,
+) -> ApiResult<Account> {
+    if input.name.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Nom du compte requis."));
+    }
+    let now = Utc::now().to_rfc3339();
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    conn.execute(
+        "INSERT INTO accounts (user_id, name, bank, account_type, currency, initial_balance, overdraft_limit, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            auth.user.id,
+            input.name.trim(),
+            input.bank.unwrap_or_default().trim(),
+            input.account_type.unwrap_or_else(|| "checking".to_string()),
+            input.currency.unwrap_or_else(|| "EUR".to_string()),
+            input.initial_balance.unwrap_or(0.0),
+            input.overdraft_limit.unwrap_or(0.0),
+            now
+        ],
+    )
+    .map_err(db_err)?;
+    let id = conn.last_insert_rowid();
+    let acc = conn
+        .query_row(
+            "SELECT id, user_id, name, bank, account_type, currency, initial_balance, overdraft_limit, created_at FROM accounts WHERE id = ?1",
+            params![id],
+            |r| {
+                let ib: f64 = r.get(6)?;
+                Ok(Account {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    name: r.get(2)?,
+                    bank: r.get(3)?,
+                    account_type: r.get(4)?,
+                    currency: r.get(5)?,
+                    initial_balance: ib,
+                    current_balance: ib,
+                    overdraft_limit: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            },
+        )
+        .map_err(db_err)?;
+    Ok(Json(acc))
+}
+
+pub async fn delete_account_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let changed = conn
+        .execute(
+            "DELETE FROM accounts WHERE id = ?1 AND user_id = ?2",
+            params![id, auth.user.id],
+        )
+        .map_err(db_err)?;
+    if changed == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "Compte introuvable."));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TxQuery {
+    pub month: Option<String>,
+    pub account_id: Option<i64>,
+    pub category: Option<String>,
+    pub tx_type: Option<String>,
+    pub q: Option<String>,
+}
+
+pub async fn list_transactions_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<TxQuery>,
+) -> ApiResult<Vec<Transaction>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.id, t.user_id, t.account_id, COALESCE(a.name, 'Compte'), t.tx_date, t.label,
+                    t.merchant, t.category, t.tx_type, t.amount, t.is_recurring, t.notes, t.created_at
+             FROM transactions t
+             LEFT JOIN accounts a ON a.id = t.account_id
+             WHERE t.user_id = ?1
+             ORDER BY t.tx_date DESC, t.id DESC
+             LIMIT 1000",
+        )
+        .map_err(db_err)?;
+
+    let month_filter = q.month.unwrap_or_default();
+    let cat_filter = q.category.unwrap_or_default();
+    let type_filter = q.tx_type.unwrap_or_default();
+    let search = q.q.unwrap_or_default().to_lowercase();
+
+    let rows: Vec<Transaction> = stmt
+        .query_map(params![auth.user.id], |r| {
+            Ok(Transaction {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                account_id: r.get(2)?,
+                account_name: r.get(3)?,
+                tx_date: r.get(4)?,
+                label: r.get(5)?,
+                merchant: r.get(6)?,
+                category: r.get(7)?,
+                tx_type: r.get(8)?,
+                amount: r.get(9)?,
+                is_recurring: r.get::<_, i64>(10)? != 0,
+                notes: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })
+        .map_err(db_err)?
+        .flatten()
+        .filter(|t| {
+            if !month_filter.is_empty() && !t.tx_date.starts_with(&month_filter) {
+                return false;
+            }
+            if let Some(aid) = q.account_id {
+                if t.account_id != aid {
+                    return false;
+                }
+            }
+            if !cat_filter.is_empty() && t.category != cat_filter {
+                return false;
+            }
+            if !type_filter.is_empty() && t.tx_type != type_filter {
+                return false;
+            }
+            if !search.is_empty()
+                && !t.label.to_lowercase().contains(&search)
+                && !t.merchant.to_lowercase().contains(&search)
+                && !t.category.to_lowercase().contains(&search)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTxInput {
+    pub account_id: i64,
+    pub tx_date: String,
+    pub label: String,
+    pub merchant: Option<String>,
+    pub category: Option<String>,
+    pub tx_type: Option<String>,
+    pub amount: f64,
+    pub is_recurring: Option<bool>,
+    pub notes: Option<String>,
+}
+
+pub async fn create_transaction_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<CreateTxInput>,
+) -> ApiResult<Transaction> {
+    if input.label.trim().is_empty() || input.amount <= 0.0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Libellé et montant positif requis.",
+        ));
+    }
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+
+    let acc_name: String = conn
+        .query_row(
+            "SELECT name FROM accounts WHERE id = ?1 AND user_id = ?2",
+            params![input.account_id, auth.user.id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Compte invalide."))?;
+
+    let (auto_cat, auto_type, auto_rec) = auto_categorize(&input.label, input.tx_type.as_deref());
+    let category = input
+        .category
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| auto_cat.to_string());
+    let tx_type = input
+        .tx_type
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| auto_type.to_string());
+    let is_rec = input.is_recurring.unwrap_or(auto_rec);
+    let now = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, is_recurring, notes, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            auth.user.id,
+            input.account_id,
+            input.tx_date.trim(),
+            input.label.trim(),
+            input.merchant.unwrap_or_default().trim(),
+            category,
+            tx_type,
+            input.amount,
+            if is_rec { 1 } else { 0 },
+            input.notes.unwrap_or_default().trim(),
+            now
+        ],
+    )
+    .map_err(db_err)?;
+    let id = conn.last_insert_rowid();
+    Ok(Json(Transaction {
+        id,
+        user_id: auth.user.id,
+        account_id: input.account_id,
+        account_name: acc_name,
+        tx_date: input.tx_date,
+        label: input.label,
+        merchant: String::new(),
+        category,
+        tx_type,
+        amount: input.amount,
+        is_recurring: is_rec,
+        notes: String::new(),
+        created_at: now,
+    }))
+}
+
+pub async fn delete_transaction_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<serde_json::Value> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let changed = conn
+        .execute(
+            "DELETE FROM transactions WHERE id = ?1 AND user_id = ?2",
+            params![id, auth.user.id],
+        )
+        .map_err(db_err)?;
+    if changed == 0 {
+        return Err(api_error(StatusCode::NOT_FOUND, "Transaction introuvable."));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportStatementInput {
+    pub account_id: i64,
+    pub raw_text: String,
+    pub use_ai: Option<bool>,
+}
+
+fn normalize_date_token(tok: &str) -> Option<String> {
+    let t = tok.trim();
+    if t.len() == 10 && &t[4..5] == "-" && &t[7..8] == "-" {
+        return Some(t.to_string());
+    }
+    if t.len() == 10 && &t[2..3] == "/" && &t[5..6] == "/" {
+        let d = &t[0..2];
+        let m = &t[3..5];
+        let y = &t[6..10];
+        if d.chars().all(|c| c.is_ascii_digit())
+            && m.chars().all(|c| c.is_ascii_digit())
+            && y.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("{y}-{m}-{d}"));
+        }
+    }
+    None
+}
+
+fn parse_amount_token(tok: &str) -> Option<f64> {
+    let clean = tok
+        .trim()
+        .replace('€', "")
+        .replace(' ', "")
+        .replace('\u{a0}', "")
+        .replace(',', ".");
+    if clean.is_empty() {
+        return None;
+    }
+    clean.parse::<f64>().ok()
+}
+
+pub async fn import_transactions_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<ImportStatementInput>,
+) -> ApiResult<serde_json::Value> {
+    if input.raw_text.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Texte ou CSV vide."));
+    }
+
+    // Parse CSV or semi-structured lines: Date;Libelle;Montant or Date,Libelle,Debit,Credit
+    let mut parsed_rows: Vec<(String, String, f64, &'static str)> = Vec::new();
+    for line in input.raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.to_lowercase().starts_with("date") {
+            continue;
+        }
+        let sep = if trimmed.contains(';') {
+            ';'
+        } else if trimmed.contains('\t') {
+            '\t'
+        } else {
+            ','
+        };
+        let parts: Vec<&str> = trimmed.split(sep).map(|s| s.trim().trim_matches('"')).collect();
+        if parts.len() >= 3 {
+            if let Some(iso_date) = normalize_date_token(parts[0]) {
+                let label = parts[1].to_string();
+                if parts.len() >= 4 {
+                    let deb = parse_amount_token(parts[2]).unwrap_or(0.0).abs();
+                    let cred = parse_amount_token(parts[3]).unwrap_or(0.0).abs();
+                    if deb > 0.0 {
+                        parsed_rows.push((iso_date, label, deb, "expense"));
+                        continue;
+                    } else if cred > 0.0 {
+                        parsed_rows.push((iso_date, label, cred, "income"));
+                        continue;
+                    }
+                }
+                if let Some(amt) = parse_amount_token(parts[2]) {
+                    let ttype = if amt < 0.0 { "expense" } else { "income" };
+                    parsed_rows.push((iso_date, label, amt.abs(), ttype));
+                }
+            }
+        }
+    }
+
+    if parsed_rows.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Aucune ligne valide détectée. Format attendu : Date (JJ/MM/AAAA ou AAAA-MM-JJ) ; Libellé ; Montant",
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let mut inserted = 0usize;
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE id = ?1 AND user_id = ?2",
+                params![input.account_id, auth.user.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Compte invalide."));
+        }
+
+        for (d, label, amt, hint) in &parsed_rows {
+            let (cat, ttype, is_rec) = auto_categorize(label, Some(hint));
+            conn.execute(
+                "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, is_recurring, notes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, 'Import', ?9)",
+                params![
+                    auth.user.id,
+                    input.account_id,
+                    d,
+                    label,
+                    cat,
+                    ttype,
+                    amt,
+                    if is_rec { 1 } else { 0 },
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            inserted += 1;
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "imported": inserted,
+        "used_ai": input.use_ai.unwrap_or(false)
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SummaryQuery {
+    pub month: Option<String>,
+}
+
+pub async fn summary_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(q): Query<SummaryQuery>,
+) -> ApiResult<serde_json::Value> {
+    let month = q
+        .month
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
+
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT tx_date, label, category, tx_type, amount
+             FROM transactions
+             WHERE user_id = ?1 AND tx_date LIKE ?2",
+        )
+        .map_err(db_err)?;
+
+    let like_pat = format!("{month}%");
+    let mut income_total = 0.0;
+    let mut expense_total = 0.0;
+    let mut transfer_total = 0.0;
+    let mut by_category: HashMap<String, f64> = HashMap::new();
+    let mut by_day: HashMap<String, f64> = HashMap::new();
+
+    let rows = stmt
+        .query_map(params![auth.user.id, like_pat], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+            ))
+        })
+        .map_err(db_err)?;
+
+    for row in rows.flatten() {
+        let (date, _label, cat, ttype, amt) = row;
+        match ttype.as_str() {
+            "income" => income_total += amt,
+            "expense" => {
+                expense_total += amt;
+                *by_category.entry(cat).or_insert(0.0) += amt;
+                *by_day.entry(date).or_insert(0.0) += amt;
+            }
+            "transfer" => transfer_total += amt,
+            _ => {}
+        }
+    }
+
+    let mut b_stmt = conn
+        .prepare("SELECT id, user_id, category, monthly_limit FROM budgets WHERE user_id = ?1 ORDER BY category ASC")
+        .map_err(db_err)?;
+    let budgets: Vec<BudgetCategory> = b_stmt
+        .query_map(params![auth.user.id], |r| {
+            let cat: String = r.get(2)?;
+            let spent = *by_category.get(&cat).unwrap_or(&0.0);
+            Ok(BudgetCategory {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                category: cat,
+                monthly_limit: r.get(3)?,
+                spent: (spent * 100.0).round() / 100.0,
+            })
+        })
+        .map_err(db_err)?
+        .flatten()
+        .collect();
+
+    let mut cat_vec: Vec<serde_json::Value> = by_category
+        .into_iter()
+        .map(|(k, v)| json!({ "category": k, "amount": (v * 100.0).round() / 100.0 }))
+        .collect();
+    cat_vec.sort_by(|a, b| {
+        b["amount"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["amount"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut day_vec: Vec<serde_json::Value> = by_day
+        .into_iter()
+        .map(|(k, v)| json!({ "date": k, "amount": (v * 100.0).round() / 100.0 }))
+        .collect();
+    day_vec.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
+
+    Ok(Json(json!({
+        "month": month,
+        "income_total": (income_total * 100.0).round() / 100.0,
+        "expense_total": (expense_total * 100.0).round() / 100.0,
+        "transfer_total": (transfer_total * 100.0).round() / 100.0,
+        "net_cashflow": ((income_total - expense_total) * 100.0).round() / 100.0,
+        "by_category": cat_vec,
+        "by_day": day_vec,
+        "budgets": budgets
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertBudgetInput {
+    pub category: String,
+    pub monthly_limit: f64,
+}
+
+pub async fn upsert_budget_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<UpsertBudgetInput>,
+) -> ApiResult<serde_json::Value> {
+    if input.category.trim().is_empty() || input.monthly_limit < 0.0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Catégorie et plafond valides requis."));
+    }
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    conn.execute(
+        "INSERT INTO budgets (user_id, category, monthly_limit) VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id, category) DO UPDATE SET monthly_limit = excluded.monthly_limit",
+        params![auth.user.id, input.category.trim(), input.monthly_limit],
+    )
+    .map_err(db_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiAnalyzeInput {
+    pub month: Option<String>,
+}
+
+pub async fn ai_analyze_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<AiAnalyzeInput>,
+) -> ApiResult<AiInsightReport> {
+    let month = input
+        .month
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
+
+    let (income, expense, cat_summary, tx_sample) = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+        let like_pat = format!("{month}%");
+        let mut stmt = conn
+            .prepare(
+                "SELECT tx_date, label, category, tx_type, amount FROM transactions
+                 WHERE user_id = ?1 AND tx_date LIKE ?2 ORDER BY amount DESC",
+            )
+            .map_err(db_err)?;
+        let mut inc = 0.0;
+        let mut exp = 0.0;
+        let mut cats: HashMap<String, f64> = HashMap::new();
+        let mut top_txs = Vec::new();
+        let rows = stmt
+            .query_map(params![auth.user.id, like_pat], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, f64>(4)?,
+                ))
+            })
+            .map_err(db_err)?;
+        for r in rows.flatten() {
+            if r.3 == "income" {
+                inc += r.4;
+            } else if r.3 == "expense" {
+                exp += r.4;
+                *cats.entry(r.2.clone()).or_insert(0.0) += r.4;
+                if top_txs.len() < 25 {
+                    top_txs.push(format!("{} | {} | {} | {:.2}€", r.0, r.2, r.1, r.4));
+                }
+            }
+        }
+        (inc, exp, cats, top_txs)
+    };
+
+    let sync_cfg = resolve_ecosystem_config(&state, false).await;
+    let prompt = format!(
+        "Analyse financière pour le mois {month}.\nRevenus totaux: {income:.2} €\nDépenses totales (hors transferts internes): {expense:.2} €\nSolde net: {:.2} €\n\nRépartition par catégorie:\n{}\n\nTop transactions:\n{}\n\nRéponds STRICTEMENT en JSON valide avec les clés: score (entier 0-100), summary (string en français), strengths (array de strings), alerts (array de strings), recommendations (array de strings), savings_potential_eur (nombre).",
+        income - expense,
+        serde_json::to_string_pretty(&cat_summary).unwrap_or_default(),
+        tx_sample.join("\n")
+    );
+
+    let sys = "Tu es SmartBudget IA, analyste financier personnel de l'écosystème oussamma.tn. Sois précis, chiffré, bienveillant et orienté action.";
+    let (score, summary, report_json, used_llm) = if sync_cfg.ai_config.enabled {
+        match call_llm(&state.http_client, &sync_cfg.ai_config, sys, &prompt).await {
+            Ok(raw) => {
+                if let Some(val) = extract_json(&raw) {
+                    let sc = val["score"].as_i64().unwrap_or(72);
+                    let sum = val["summary"]
+                        .as_str()
+                        .unwrap_or("Analyse IA terminée.")
+                        .to_string();
+                    (sc, sum, val, true)
+                } else {
+                    (72, raw.clone(), json!({ "raw": raw }), true)
+                }
+            }
+            Err(e) => {
+                let fallback = build_deterministic_report(income, expense, &cat_summary, Some(&e));
+                (
+                    fallback["score"].as_i64().unwrap_or(65),
+                    fallback["summary"].as_str().unwrap_or("").to_string(),
+                    fallback,
+                    false,
+                )
+            }
+        }
+    } else {
+        let fallback = build_deterministic_report(income, expense, &cat_summary, None);
+        (
+            fallback["score"].as_i64().unwrap_or(65),
+            fallback["summary"].as_str().unwrap_or("").to_string(),
+            fallback,
+            false,
+        )
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let mut final_json = report_json;
+    if let Some(obj) = final_json.as_object_mut() {
+        obj.insert("used_ai".to_string(), json!(used_llm));
+        obj.insert("ai_provider".to_string(), json!(sync_cfg.ai_config.provider));
+    }
+
+    let id = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+        conn.execute(
+            "INSERT INTO ai_reports (user_id, month, score, summary, report_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                auth.user.id,
+                month,
+                score,
+                summary,
+                serde_json::to_string(&final_json).unwrap_or_else(|_| "{}".to_string()),
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        conn.last_insert_rowid()
+    };
+
+    Ok(Json(AiInsightReport {
+        id,
+        user_id: auth.user.id,
+        month,
+        score,
+        summary,
+        report_json: final_json,
+        created_at: now,
+    }))
+}
+
+fn build_deterministic_report(
+    income: f64,
+    expense: f64,
+    cats: &HashMap<String, f64>,
+    err_note: Option<&str>,
+) -> serde_json::Value {
+    let net = income - expense;
+    let score = if income <= 0.0 && expense <= 0.0 {
+        75
+    } else if net >= income * 0.15 {
+        86
+    } else if net > 0.0 {
+        72
+    } else {
+        48
+    };
+    let mut alerts = Vec::new();
+    if let Some(fees) = cats.get("Frais bancaires") {
+        if *fees > 15.0 {
+            alerts.push(format!("Frais bancaires élevés ({fees:.2} €) : surveillez le découvert."));
+        }
+    }
+    if let Some(bnpl) = cats.get("Paiement 4X") {
+        if *bnpl > 50.0 {
+            alerts.push(format!("Échéances Paiement 4X cumulées ({bnpl:.2} €) : risque de tension en début de mois."));
+        }
+    }
+    if let Some(tnd) = cats.get("Retraits Tunisie") {
+        if *tnd > 300.0 {
+            alerts.push(format!("Retraits DAB Tunisie importants ({tnd:.2} €) : regroupez les retraits pour limiter les frais fixes de 13-15 TND."));
+        }
+    }
+    if let Some(e) = err_note {
+        alerts.push(format!("IA distante indisponible ({e}), analyse locale appliquée."));
+    }
+    json!({
+        "score": score,
+        "summary": format!("Revenus: {income:.2} €, Dépenses: {expense:.2} €, Solde net: {net:.2} €."),
+        "strengths": if net >= 0.0 { vec!["Cashflow mensuel positif."] } else { vec!["Suivi centralisé des comptes actif."] },
+        "alerts": alerts,
+        "recommendations": [
+            "Attendez le 15 du mois avant d'alimenter Revolut pour éviter le découvert SG.",
+            "Plafonnez les dépenses variables par catégorie dans l'onglet Budgets."
+        ],
+        "savings_potential_eur": (expense * 0.10 * 100.0).round() / 100.0
+    })
+}
+
+pub async fn list_ai_reports_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Vec<AiInsightReport>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, user_id, month, score, summary, report_json, created_at
+             FROM ai_reports WHERE user_id = ?1 ORDER BY id DESC LIMIT 20",
+        )
+        .map_err(db_err)?;
+    let list = stmt
+        .query_map(params![auth.user.id], |r| {
+            let raw: String = r.get(5)?;
+            let parsed = serde_json::from_str(&raw).unwrap_or(json!({}));
+            Ok(AiInsightReport {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                month: r.get(2)?,
+                score: r.get(3)?,
+                summary: r.get(4)?,
+                report_json: parsed,
+                created_at: r.get(6)?,
+            })
+        })
+        .map_err(db_err)?
+        .flatten()
+        .collect();
+    Ok(Json(list))
+}
+
+pub async fn list_chat_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ApiResult<Vec<serde_json::Value>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, role, content, created_at FROM ai_chat_messages WHERE user_id = ?1 ORDER BY id ASC LIMIT 60",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![auth.user.id], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "content": r.get::<_, String>(2)?,
+                "created_at": r.get::<_, String>(3)?,
+            }))
+        })
+        .map_err(db_err)?
+        .flatten()
+        .collect();
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChatInput {
+    pub message: String,
+    pub month: Option<String>,
+}
+
+pub async fn chat_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<ChatInput>,
+) -> ApiResult<serde_json::Value> {
+    if input.message.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Message vide."));
+    }
+    let month = input
+        .month
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
+
+    let context = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ai_chat_messages (user_id, role, content, created_at) VALUES (?1, 'user', ?2, ?3)",
+            params![auth.user.id, input.message.trim(), now],
+        )
+        .map_err(db_err)?;
+
+        let like_pat = format!("{month}%");
+        let mut stmt = conn
+            .prepare(
+                "SELECT tx_date, label, category, tx_type, amount FROM transactions
+                 WHERE user_id = ?1 AND tx_date LIKE ?2 ORDER BY tx_date DESC LIMIT 40",
+            )
+            .map_err(db_err)?;
+        let lines: Vec<String> = stmt
+            .query_map(params![auth.user.id, like_pat], |r| {
+                Ok(format!(
+                    "{} | {} | {} | {} | {:.2}€",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(4)?
+                ))
+            })
+            .map_err(db_err)?
+            .flatten()
+            .collect();
+        lines.join("\n")
+    };
+
+    let sync_cfg = resolve_ecosystem_config(&state, false).await;
+    let sys = "Tu es SmartBudget IA, conseiller financier personnel connecté à oussamma.tn. Réponds en français de façon claire, chiffrée et concise en t'appuyant sur les transactions de l'utilisateur.";
+    let user_prompt = format!(
+        "Contexte transactions ({month}):\n{}\n\nQuestion utilisateur: {}",
+        if context.is_empty() {
+            "Aucune transaction enregistrée pour ce mois."
+        } else {
+            &context
+        },
+        input.message.trim()
+    );
+
+    let reply = if sync_cfg.ai_config.enabled {
+        call_llm(&state.http_client, &sync_cfg.ai_config, sys, &user_prompt)
+            .await
+            .unwrap_or_else(|e| format!("IA temporairement indisponible ({e})."))
+    } else {
+        "L'IA oussamma.tn n'est pas encore synchronisée. Configurez `OUSSAMMA_SYNC_CLIENT_ID` / `OUSSAMMA_SYNC_CLIENT_SECRET` (ou une clé fallback dans Admin) pour activer le conseiller IA en direct.".to_string()
+    };
+
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "DB lock"))?;
+        conn.execute(
+            "INSERT INTO ai_chat_messages (user_id, role, content, created_at) VALUES (?1, 'assistant', ?2, ?3)",
+            params![auth.user.id, reply, now],
+        )
+        .map_err(db_err)?;
+    }
+
+    Ok(Json(json!({ "reply": reply, "ai_enabled": sync_cfg.ai_config.enabled })))
+}

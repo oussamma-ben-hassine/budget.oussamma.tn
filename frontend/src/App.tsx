@@ -1,0 +1,771 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Wallet,
+  TrendingUp,
+  TrendingDown,
+  Sparkles,
+  Plus,
+  Upload,
+  Settings,
+  LogOut,
+  Trash2,
+  Send,
+  RefreshCw,
+  ShieldCheck,
+  AlertTriangle,
+  PieChart,
+  List,
+} from 'lucide-react';
+import { apiFetch, getToken, setToken, startSsoLogin } from './api';
+import type {
+  Account,
+  AiInsightReport,
+  BootstrapData,
+  ChatMessage,
+  SummaryData,
+  Transaction,
+  User,
+} from './types';
+
+const CATEGORIES = [
+  'Logement',
+  'Énergie',
+  'Assurances',
+  'Télécom',
+  'Courses',
+  'Restauration',
+  'Transport',
+  'Retraits Tunisie',
+  'Retraits DAB',
+  'Sport & Loisirs',
+  'Abonnements',
+  'Paiement 4X',
+  'Frais bancaires',
+  'Salaire',
+  'Remboursements & Revenus',
+  'Transfert interne',
+  'Divers',
+];
+
+function fmtEur(n: number): string {
+  return new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(n);
+}
+
+export default function App() {
+  const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
+  const [user, setUser] = useState<User | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<'dashboard' | 'transactions' | 'budgets' | 'ai' | 'admin'>('dashboard');
+  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [summary, setSummary] = useState<SummaryData | null>(null);
+  const [reports, setReports] = useState<AiInsightReport[]>([]);
+  const [chatMsgs, setChatMsgs] = useState<ChatMessage[]>([]);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // Forms
+  const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [txAccountId, setTxAccountId] = useState<number>(0);
+  const [txLabel, setTxLabel] = useState('');
+  const [txAmount, setTxAmount] = useState('');
+  const [txType, setTxType] = useState<'expense' | 'income' | 'transfer'>('expense');
+  const [txCat, setTxCat] = useState('');
+  const [importText, setImportText] = useState('');
+  const [searchQ, setSearchQ] = useState('');
+
+  const [newAccName, setNewAccName] = useState('');
+  const [newAccBank, setNewAccBank] = useState('');
+  const [newAccInit, setNewAccInit] = useState('0');
+  const [newAccOverdraft, setNewAccOverdraft] = useState('0');
+
+  const [budgetCat, setBudgetCat] = useState('Courses');
+  const [budgetLimit, setBudgetLimit] = useState('250');
+
+  const [chatInput, setChatInput] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
+
+  // Admin
+  const [adminSso, setAdminSso] = useState<any>(null);
+  const [ssoCid, setSsoCid] = useState('');
+  const [ssoCsec, setSsoCsec] = useState('');
+  const [syncCid, setSyncCid] = useState('');
+  const [syncCsec, setSyncCsec] = useState('');
+
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (hash.includes('token=')) {
+      const m = hash.match(/token=([^&]+)/);
+      if (m?.[1]) {
+        setToken(decodeURIComponent(m[1]));
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    }
+    init();
+  }, []);
+
+  async function init() {
+    setLoading(true);
+    try {
+      const bs = await apiFetch<BootstrapData>('/api/bootstrap');
+      setBootstrap(bs);
+      if (bs.design?.theme) {
+        document.documentElement.setAttribute('data-theme', bs.design.theme);
+      }
+      if (getToken()) {
+        const me = await apiFetch<User>('/api/auth/me');
+        setUser(me);
+        await refreshData(month);
+      }
+    } catch {
+      setToken('');
+      setUser(null);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function refreshData(targetMonth: string) {
+    const [accs, txs, sum, reps, chats] = await Promise.all([
+      apiFetch<Account[]>('/api/accounts'),
+      apiFetch<Transaction[]>(`/api/transactions?month=${encodeURIComponent(targetMonth)}`),
+      apiFetch<SummaryData>(`/api/summary?month=${encodeURIComponent(targetMonth)}`),
+      apiFetch<AiInsightReport[]>('/api/ai/reports'),
+      apiFetch<ChatMessage[]>('/api/ai/chat'),
+    ]);
+    setAccounts(accs);
+    if (accs.length > 0 && txAccountId === 0) setTxAccountId(accs[0].id);
+    setTransactions(txs);
+    setSummary(sum);
+    setReports(reps);
+    setChatMsgs(chats);
+  }
+
+  useEffect(() => {
+    if (user) {
+      refreshData(month).catch((e) => setErrorMsg(e.message));
+    }
+  }, [month]);
+
+  async function handleDevLogin() {
+    try {
+      const res = await apiFetch<{ token: string; user: User }>('/api/auth/dev-login', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setToken(res.token);
+      setUser(res.user);
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  }
+
+  async function handleAddTx(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    try {
+      await apiFetch('/api/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: txAccountId || accounts[0]?.id,
+          tx_date: txDate,
+          label: txLabel,
+          amount: parseFloat(txAmount.replace(',', '.')),
+          tx_type: txType,
+          category: txCat || undefined,
+        }),
+      });
+      setTxLabel('');
+      setTxAmount('');
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  }
+
+  async function handleImport() {
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ imported: number }>('/api/transactions/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: txAccountId || accounts[0]?.id,
+          raw_text: importText,
+          use_ai: true,
+        }),
+      });
+      setImportText('');
+      await refreshData(month);
+      alert(`${res.imported} transaction(s) importée(s) et catégorisée(s) !`);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    }
+  }
+
+  async function handleDeleteTx(id: number) {
+    await apiFetch(`/api/transactions/${id}`, { method: 'DELETE' });
+    await refreshData(month);
+  }
+
+  async function handleAddAccount(e: React.FormEvent) {
+    e.preventDefault();
+    await apiFetch('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: newAccName,
+        bank: newAccBank,
+        initial_balance: parseFloat(newAccInit) || 0,
+        overdraft_limit: parseFloat(newAccOverdraft) || 0,
+      }),
+    });
+    setNewAccName('');
+    setNewAccBank('');
+    await refreshData(month);
+  }
+
+  async function handleUpsertBudget(e: React.FormEvent) {
+    e.preventDefault();
+    await apiFetch('/api/budgets', {
+      method: 'POST',
+      body: JSON.stringify({
+        category: budgetCat,
+        monthly_limit: parseFloat(budgetLimit) || 0,
+      }),
+    });
+    await refreshData(month);
+  }
+
+  async function handleRunAiAnalyze() {
+    setAiBusy(true);
+    setErrorMsg('');
+    try {
+      await apiFetch('/api/ai/analyze', {
+        method: 'POST',
+        body: JSON.stringify({ month }),
+      });
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleSendChat(e: React.FormEvent) {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    setAiBusy(true);
+    try {
+      await apiFetch('/api/ai/chat', {
+        method: 'POST',
+        body: JSON.stringify({ message: chatInput, month }),
+      });
+      setChatInput('');
+      await refreshData(month);
+    } catch (e: any) {
+      setErrorMsg(e.message);
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function loadAdmin() {
+    const data = await apiFetch<any>('/api/admin/sso');
+    setAdminSso(data);
+    const p = data.providers?.[0];
+    if (p) setSsoCid(p.client_id || '');
+    setSyncCid(data.sync_client_id || '');
+  }
+
+  async function saveAdmin(e: React.FormEvent) {
+    e.preventDefault();
+    await apiFetch('/api/admin/sso', {
+      method: 'PUT',
+      body: JSON.stringify({
+        slug: 'oussamma',
+        client_id: ssoCid,
+        client_secret: ssoCsec || undefined,
+        sync_client_id: syncCid,
+        sync_client_secret: syncCsec || undefined,
+      }),
+    });
+    setSsoCsec('');
+    setSyncCsec('');
+    await loadAdmin();
+    await init();
+  }
+
+  const totalBalance = useMemo(
+    () => accounts.reduce((acc, a) => acc + a.current_balance, 0),
+    [accounts]
+  );
+
+  const filteredTx = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    if (!q) return transactions;
+    return transactions.filter(
+      (t) =>
+        t.label.toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q) ||
+        t.account_name.toLowerCase().includes(q)
+    );
+  }, [transactions, searchQ]);
+
+  if (loading) {
+    return (
+      <div className="login-page">
+        <div className="card">Chargement de SmartBudget...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    const oussammaProv = bootstrap?.sso_providers?.find((p) => p.slug === 'oussamma');
+    return (
+      <div className="login-page">
+        <div className="login-card">
+          <div className="brand" style={{ justifyContent: 'center', marginBottom: 12 }}>
+            <div className="brand-badge">
+              <Wallet size={18} />
+            </div>
+            <span>SmartBudget</span>
+          </div>
+          <p style={{ color: 'var(--muted)', fontSize: 14, marginBottom: 24 }}>
+            Gestion de dépenses & analyse financière par IA connectée à <strong>oussamma.tn</strong>
+          </p>
+
+          {errorMsg && (
+            <div className="card" style={{ background: 'var(--danger-soft)', color: 'var(--danger)', marginBottom: 16, fontSize: 13 }}>
+              {errorMsg}
+            </div>
+          )}
+
+          <button
+            className="btn btn-primary"
+            style={{ width: '100%', justifyContent: 'center', padding: '12px 18px', fontSize: 15 }}
+            onClick={() => startSsoLogin('oussamma')}
+          >
+            <ShieldCheck size={18} />
+            Se connecter avec oussamma.tn SSO
+          </button>
+
+          {!oussammaProv?.configured && (
+            <p style={{ fontSize: 12, color: 'var(--warning)', marginTop: 12 }}>
+              Client OIDC non encore configuré dans l'environnement.
+            </p>
+          )}
+
+          {bootstrap?.allow_dev_sandbox && (
+            <button
+              className="btn btn-secondary"
+              style={{ width: '100%', justifyContent: 'center', marginTop: 10 }}
+              onClick={handleDevLogin}
+            >
+              Connexion Sandbox (Dev)
+            </button>
+          )}
+
+          <div style={{ marginTop: 20, fontSize: 12, color: 'var(--muted)' }}>
+            IA : {bootstrap?.ai_enabled ? `${bootstrap.ai_provider} (${bootstrap.ai_model})` : 'Synchronisation oussamma.tn prête'}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const latestReport = reports[0];
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-badge">
+            <Wallet size={18} />
+          </div>
+          <div>
+            <div>SmartBudget</div>
+            <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 500 }}>
+              budget.oussamma.tn · {bootstrap?.ai_enabled ? `IA ${bootstrap.ai_provider}` : 'Mode analytique'}
+            </div>
+          </div>
+        </div>
+
+        <nav className="nav-tabs">
+          <button className={`tab-btn ${tab === 'dashboard' ? 'active' : ''}`} onClick={() => setTab('dashboard')}>
+            <PieChart size={15} /> Tableau de bord
+          </button>
+          <button className={`tab-btn ${tab === 'transactions' ? 'active' : ''}`} onClick={() => setTab('transactions')}>
+            <List size={15} /> Transactions
+          </button>
+          <button className={`tab-btn ${tab === 'budgets' ? 'active' : ''}`} onClick={() => setTab('budgets')}>
+            <Wallet size={15} /> Comptes & Budgets
+          </button>
+          <button className={`tab-btn ${tab === 'ai' ? 'active' : ''}`} onClick={() => setTab('ai')}>
+            <Sparkles size={15} /> Analyse IA
+          </button>
+          {(user.role === 'super-admin' || user.role === 'admin') && (
+            <button
+              className={`tab-btn ${tab === 'admin' ? 'active' : ''}`}
+              onClick={() => {
+                setTab('admin');
+                loadAdmin().catch(() => {});
+              }}
+            >
+              <Settings size={15} /> Admin
+            </button>
+          )}
+        </nav>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <input
+            type="month"
+            className="input"
+            style={{ width: 150, padding: '6px 10px', fontSize: 13 }}
+            value={month}
+            onChange={(e) => setMonth(e.target.value)}
+          />
+          <button
+            className="btn btn-secondary"
+            onClick={() => {
+              setToken('');
+              setUser(null);
+            }}
+            title="Déconnexion"
+          >
+            <LogOut size={15} />
+          </button>
+        </div>
+      </header>
+
+      <main className="main-content">
+        {errorMsg && (
+          <div className="card" style={{ background: 'var(--danger-soft)', color: 'var(--danger)', marginBottom: 16 }}>
+            {errorMsg}
+          </div>
+        )}
+
+        {tab === 'dashboard' && (
+          <>
+            <div className="grid-4">
+              <div className="card">
+                <div className="kpi-label">Solde cumulé</div>
+                <div className={`kpi-value ${totalBalance >= 0 ? 'pos' : 'neg'}`}>{fmtEur(totalBalance)}</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>{accounts.length} compte(s) actif(s)</div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Revenus ({month})</div>
+                <div className="kpi-value pos">
+                  <TrendingUp size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                  {fmtEur(summary?.income_total || 0)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Dépenses ({month})</div>
+                <div className="kpi-value neg">
+                  <TrendingDown size={18} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                  {fmtEur(summary?.expense_total || 0)}
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                  Hors transferts internes ({fmtEur(summary?.transfer_total || 0)})
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Cashflow Net</div>
+                <div className={`kpi-value ${(summary?.net_cashflow || 0) >= 0 ? 'pos' : 'neg'}`}>
+                  {fmtEur(summary?.net_cashflow || 0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <h3 style={{ marginTop: 0 }}>Répartition des dépenses ({month})</h3>
+                {summary?.by_category?.length ? (
+                  summary.by_category.map((c) => {
+                    const pct = summary.expense_total > 0 ? Math.min(100, (c.amount / summary.expense_total) * 100) : 0;
+                    return (
+                      <div key={c.category} style={{ marginBottom: 12 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                          <span><strong>{c.category}</strong></span>
+                          <span>{fmtEur(c.amount)} ({pct.toFixed(0)}%)</span>
+                        </div>
+                        <div className="progress-track">
+                          <div className="progress-fill" style={{ width: `${pct}%`, background: 'var(--accent)' }} />
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p style={{ color: 'var(--muted)', fontSize: 14 }}>Aucune dépense enregistrée sur ce mois.</p>
+                )}
+              </div>
+
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3 style={{ marginTop: 0 }}>Dernier diagnostic IA</h3>
+                  <button className="btn btn-primary" onClick={handleRunAiAnalyze} disabled={aiBusy}>
+                    <Sparkles size={15} /> {aiBusy ? 'Analyse...' : 'Analyser avec IA'}
+                  </button>
+                </div>
+                {latestReport ? (
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
+                      <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)', fontSize: 14 }}>
+                        Score : {latestReport.score}/100
+                      </span>
+                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>Mois {latestReport.month}</span>
+                    </div>
+                    <p style={{ fontSize: 14, lineHeight: 1.5 }}>{latestReport.summary}</p>
+                    {latestReport.report_json?.alerts?.map((a, i) => (
+                      <div key={i} style={{ fontSize: 13, color: 'var(--danger)', marginBottom: 6, display: 'flex', gap: 6 }}>
+                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} /> {a}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p style={{ color: 'var(--muted)', fontSize: 14 }}>
+                    Cliquez sur « Analyser avec IA » pour obtenir un diagnostic complet de vos dépenses.
+                  </p>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === 'transactions' && (
+          <>
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0 }}>Nouvelle opération</h3>
+              <form onSubmit={handleAddTx}>
+                <div className="form-row">
+                  <input type="date" className="input" value={txDate} onChange={(e) => setTxDate(e.target.value)} required />
+                  <select className="select" value={txAccountId} onChange={(e) => setTxAccountId(Number(e.target.value))}>
+                    {accounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name} ({a.bank})</option>
+                    ))}
+                  </select>
+                  <input className="input" placeholder="Libellé (ex: Lidl, Loyer...)" value={txLabel} onChange={(e) => setTxLabel(e.target.value)} required />
+                  <input className="input" type="number" step="0.01" placeholder="Montant €" value={txAmount} onChange={(e) => setTxAmount(e.target.value)} required />
+                  <select className="select" value={txType} onChange={(e) => setTxType(e.target.value as any)}>
+                    <option value="expense">Dépense</option>
+                    <option value="income">Revenu</option>
+                    <option value="transfer">Transfert interne</option>
+                  </select>
+                  <select className="select" value={txCat} onChange={(e) => setTxCat(e.target.value)}>
+                    <option value="">Auto-catégorie</option>
+                    {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </div>
+                <button className="btn btn-primary" type="submit"><Plus size={15} /> Ajouter</button>
+              </form>
+            </div>
+
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3 style={{ marginTop: 0 }}>Importer un relevé (CSV / Copier-coller)</h3>
+              <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 0 }}>
+                Format : <code>JJ/MM/AAAA ; Libellé ; Montant</code> (ex: <code>01/12/2026 ; VIR RECU AKKODIS ; 2974,96</code> ou <code>03/12/2026 ; Loyer Samir Dar ; -1050,00</code>)
+              </p>
+              <textarea
+                className="textarea"
+                rows={4}
+                placeholder="Collez ici vos lignes CSV..."
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+              />
+              <button className="btn btn-secondary" style={{ marginTop: 10 }} onClick={handleImport} disabled={!importText.trim()}>
+                <Upload size={15} /> Importer & Catégoriser
+              </button>
+            </div>
+
+            <div className="card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, gap: 12, flexWrap: 'wrap' }}>
+                <h3 style={{ margin: 0 }}>Transactions ({filteredTx.length})</h3>
+                <input
+                  className="input"
+                  style={{ maxWidth: 260 }}
+                  placeholder="Rechercher..."
+                  value={searchQ}
+                  onChange={(e) => setSearchQ(e.target.value)}
+                />
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Compte</th>
+                      <th>Libellé</th>
+                      <th>Catégorie</th>
+                      <th>Montant</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredTx.map((t) => (
+                      <tr key={t.id}>
+                        <td>{t.tx_date}</td>
+                        <td>{t.account_name}</td>
+                        <td>{t.label}</td>
+                        <td><span className="pill">{t.category}</span></td>
+                        <td className={t.tx_type === 'income' ? 'pos' : t.tx_type === 'expense' ? 'neg' : ''}>
+                          {t.tx_type === 'income' ? '+' : t.tx_type === 'expense' ? '-' : ''}
+                          {fmtEur(t.amount)}
+                        </td>
+                        <td>
+                          <button className="btn btn-danger" style={{ padding: '4px 8px' }} onClick={() => handleDeleteTx(t.id)}>
+                            <Trash2 size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === 'budgets' && (
+          <div className="grid-2">
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>Comptes bancaires</h3>
+              {accounts.map((a) => (
+                <div key={a.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
+                  <div>
+                    <strong>{a.name}</strong>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      {a.bank} · Découvert max {fmtEur(a.overdraft_limit)}
+                    </div>
+                  </div>
+                  <div className={a.current_balance >= 0 ? 'pos' : 'neg'} style={{ fontWeight: 700, fontSize: 16 }}>
+                    {fmtEur(a.current_balance)}
+                  </div>
+                </div>
+              ))}
+              <form onSubmit={handleAddAccount} style={{ marginTop: 16 }}>
+                <div className="form-row">
+                  <input className="input" placeholder="Nom du compte" value={newAccName} onChange={(e) => setNewAccName(e.target.value)} required />
+                  <input className="input" placeholder="Banque (ex: SG, Revolut)" value={newAccBank} onChange={(e) => setNewAccBank(e.target.value)} />
+                  <input className="input" type="number" step="0.01" placeholder="Solde initial" value={newAccInit} onChange={(e) => setNewAccInit(e.target.value)} />
+                  <input className="input" type="number" step="0.01" placeholder="Découvert autorisé" value={newAccOverdraft} onChange={(e) => setNewAccOverdraft(e.target.value)} />
+                </div>
+                <button className="btn btn-primary" type="submit"><Plus size={15} /> Ajouter un compte</button>
+              </form>
+            </div>
+
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>Budgets mensuels ({month})</h3>
+              {summary?.budgets?.map((b) => {
+                const pct = b.monthly_limit > 0 ? Math.min(100, (b.spent / b.monthly_limit) * 100) : 0;
+                const over = b.spent > b.monthly_limit;
+                return (
+                  <div key={b.id} style={{ marginBottom: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                      <span><strong>{b.category}</strong></span>
+                      <span className={over ? 'neg' : ''}>{fmtEur(b.spent)} / {fmtEur(b.monthly_limit)}</span>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${pct}%`, background: over ? 'var(--danger)' : 'var(--success)' }} />
+                    </div>
+                  </div>
+                );
+              })}
+              <form onSubmit={handleUpsertBudget} style={{ marginTop: 16, display: 'flex', gap: 8 }}>
+                <select className="select" value={budgetCat} onChange={(e) => setBudgetCat(e.target.value)}>
+                  {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+                <input className="input" type="number" step="10" value={budgetLimit} onChange={(e) => setBudgetLimit(e.target.value)} />
+                <button className="btn btn-primary" type="submit">Définir</button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {tab === 'ai' && (
+          <div className="grid-2">
+            <div className="card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                <h3 style={{ margin: 0 }}>Audit financier IA ({month})</h3>
+                <button className="btn btn-primary" onClick={handleRunAiAnalyze} disabled={aiBusy}>
+                  <Sparkles size={15} /> {aiBusy ? 'Analyse en cours...' : 'Générer rapport IA'}
+                </button>
+              </div>
+              {reports.map((r) => (
+                <div key={r.id} style={{ padding: 14, background: 'var(--surface-2)', borderRadius: 12, marginBottom: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <strong>Mois {r.month}</strong>
+                    <span className="pill" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                      Score {r.score}/100
+                    </span>
+                  </div>
+                  <p style={{ fontSize: 13, margin: '6px 0' }}>{r.summary}</p>
+                  {r.report_json?.recommendations?.length ? (
+                    <ul style={{ fontSize: 13, paddingLeft: 18, margin: '8px 0 0' }}>
+                      {r.report_json.recommendations.map((rec, idx) => <li key={idx}>{rec}</li>)}
+                    </ul>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>Conseiller Budget IA (oussamma.tn)</h3>
+              <div className="chat-box">
+                {chatMsgs.length === 0 && (
+                  <div style={{ color: 'var(--muted)', fontSize: 13 }}>
+                    Posez une question sur vos dépenses, votre découvert ou vos abonnements...
+                  </div>
+                )}
+                {chatMsgs.map((m) => (
+                  <div key={m.id} className={`chat-msg ${m.role}`}>{m.content}</div>
+                ))}
+              </div>
+              <form onSubmit={handleSendChat} style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input"
+                  placeholder="Ex: Comment réduire mes frais bancaires ?"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                />
+                <button className="btn btn-primary" type="submit" disabled={aiBusy}>
+                  <Send size={15} />
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {tab === 'admin' && (
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3 style={{ marginTop: 0 }}>Configuration SSO & IA oussamma.tn</h3>
+              <button className="btn btn-secondary" onClick={() => apiFetch('/api/admin/sync', { method: 'POST' }).then(() => loadAdmin())}>
+                <RefreshCw size={15} /> Forcer Sync
+              </button>
+            </div>
+            {adminSso && (
+              <p style={{ fontSize: 13, color: 'var(--muted)' }}>
+                Source : {adminSso.ecosystem_sync?.source} · IA active : {adminSso.ecosystem_sync?.ai_enabled ? `${adminSso.ecosystem_sync.ai_provider} (${adminSso.ecosystem_sync.ai_model})` : 'Non'}
+                <br />
+                Redirect URI OIDC : <code>{adminSso.providers?.[0]?.redirect_uri}</code>
+              </p>
+            )}
+            <form onSubmit={saveAdmin} style={{ marginTop: 14 }}>
+              <div className="form-row">
+                <input className="input" placeholder="OUSSAMMA_SSO_CLIENT_ID" value={ssoCid} onChange={(e) => setSsoCid(e.target.value)} />
+                <input className="input" type="password" placeholder="OUSSAMMA_SSO_CLIENT_SECRET (laisser vide si inchangé)" value={ssoCsec} onChange={(e) => setSsoCsec(e.target.value)} />
+              </div>
+              <div className="form-row">
+                <input className="input" placeholder="OUSSAMMA_SYNC_CLIENT_ID" value={syncCid} onChange={(e) => setSyncCid(e.target.value)} />
+                <input className="input" type="password" placeholder="OUSSAMMA_SYNC_CLIENT_SECRET" value={syncCsec} onChange={(e) => setSyncCsec(e.target.value)} />
+              </div>
+              <button className="btn btn-primary" type="submit">Enregistrer & Synchroniser</button>
+            </form>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

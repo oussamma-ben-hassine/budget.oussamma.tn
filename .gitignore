@@ -1,0 +1,10 @@
+target/
+node_modules/
+dist/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+frontend/android/.gradle/
+frontend/android/app/build/
