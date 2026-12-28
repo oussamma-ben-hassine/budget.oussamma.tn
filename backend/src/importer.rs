@@ -10,6 +10,7 @@ pub struct ParsedTx {
     pub category: String,
     pub tx_type: String,
     pub amount: f64,
+    pub balance_delta: f64,
     pub is_recurring: bool,
     pub notes: String,
 }
@@ -157,12 +158,15 @@ pub fn parse_sg_layout(text: &str) -> Vec<ParsedTx> {
             };
             if amt > 0.0 && !full_label.is_empty() {
                 let (cat, ttype, is_rec) = auto_categorize(&full_label, Some(hint));
+                let rounded = (amt * 100.0).round() / 100.0;
+                let delta = if hint == "income" { rounded } else { -rounded };
                 out.push(ParsedTx {
                     tx_date: c.date,
                     label: full_label.chars().take(180).collect(),
                     category: cat.to_string(),
                     tx_type: ttype.to_string(),
-                    amount: (amt * 100.0).round() / 100.0,
+                    amount: rounded,
+                    balance_delta: delta,
                     is_recurring: is_rec,
                     notes: "Import PDF SG".to_string(),
                 });
@@ -308,12 +312,15 @@ pub fn parse_revolut_layout(text: &str) -> Vec<ParsedTx> {
             };
             if amt > 0.0 && !full_label.is_empty() {
                 let (cat, ttype, is_rec) = auto_categorize(&full_label, Some(hint));
+                let rounded = (amt * 100.0).round() / 100.0;
+                let delta = if hint == "income" { rounded } else { -rounded };
                 out.push(ParsedTx {
                     tx_date: c.date,
                     label: full_label.chars().take(180).collect(),
                     category: cat.to_string(),
                     tx_type: ttype.to_string(),
-                    amount: (amt * 100.0).round() / 100.0,
+                    amount: rounded,
+                    balance_delta: delta,
                     is_recurring: is_rec,
                     notes: "Import PDF Revolut".to_string(),
                 });
@@ -461,18 +468,19 @@ pub fn parse_csv_text(text: &str) -> Vec<ParsedTx> {
                     let cred = parse_csv_amount(parts[3]).unwrap_or(0.0).abs();
                     if deb > 0.0 {
                         let (cat, ttype, rec) = auto_categorize(&label, Some("expense"));
-                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: deb, is_recurring: rec, notes: "Import CSV".into() });
+                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: deb, balance_delta: -deb, is_recurring: rec, notes: "Import CSV".into() });
                         continue;
                     } else if cred > 0.0 {
                         let (cat, ttype, rec) = auto_categorize(&label, Some("income"));
-                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: cred, is_recurring: rec, notes: "Import CSV".into() });
+                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: cred, balance_delta: cred, is_recurring: rec, notes: "Import CSV".into() });
                         continue;
                     }
                 }
                 if let Some(amt) = parse_csv_amount(parts[2]) {
                     let hint = if amt < 0.0 { "expense" } else { "income" };
                     let (cat, ttype, rec) = auto_categorize(&label, Some(hint));
-                    out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: amt.abs(), is_recurring: rec, notes: "Import CSV".into() });
+                    let delta = if amt < 0.0 { -amt.abs() } else { amt.abs() };
+                    out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: amt.abs(), balance_delta: delta, is_recurring: rec, notes: "Import CSV".into() });
                 }
             }
             // Revolut CSV format: Type,Produit,Date de début,Date de fin,Description,Montant,Frais,...
@@ -482,11 +490,33 @@ pub fn parse_csv_text(text: &str) -> Vec<ParsedTx> {
                     if let Some(amt) = parse_csv_amount(parts[5]) {
                         let hint = if amt < 0.0 { "expense" } else { "income" };
                         let (cat, ttype, rec) = auto_categorize(&label, Some(hint));
-                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: amt.abs(), is_recurring: rec, notes: "Import CSV Revolut".into() });
+                        let delta = if amt < 0.0 { -amt.abs() } else { amt.abs() };
+                        out.push(ParsedTx { tx_date: iso_date, label, category: cat.into(), tx_type: ttype.into(), amount: amt.abs(), balance_delta: delta, is_recurring: rec, notes: "Import CSV Revolut".into() });
                     }
                 }
             }
         }
     }
     out
+}
+
+pub fn extract_sg_closing_balance(text: &str) -> Option<(String, f64)> {
+    for line in text.lines() {
+        if let Some(pos) = line.find("NOUVEAU SOLDE AU ") {
+            let rest = line[pos + "NOUVEAU SOLDE AU ".len()..].trim();
+            if rest.len() >= 10 {
+                let date_tok = &rest[..10];
+                if let Some(iso_date) = normalize_date(date_tok) {
+                    let after_date = rest[10..].trim();
+                    let is_neg = after_date.starts_with('-');
+                    let num_part = after_date.trim_start_matches(['+', '-', ' ']);
+                    if let Some(val) = parse_fr_amount(num_part) {
+                        let signed = if is_neg { -val.abs() } else { val.abs() };
+                        return Some((iso_date, (signed * 100.0).round() / 100.0));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
