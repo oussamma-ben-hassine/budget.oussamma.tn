@@ -124,11 +124,17 @@ pub fn init_db(conn: &Connection, oussamma_base_url: &str) -> Result<(), String>
             user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             role TEXT NOT NULL,
             content TEXT NOT NULL,
+            actions_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
         );
         ",
     )
     .map_err(|e| e.to_string())?;
+
+    let _ = conn.execute(
+        "ALTER TABLE ai_chat_messages ADD COLUMN actions_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
 
     let now = Utc::now().to_rfc3339();
     conn.execute(

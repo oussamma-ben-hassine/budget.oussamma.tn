@@ -3,7 +3,7 @@ use std::process::Command;
 
 use crate::budget::auto_categorize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ParsedTx {
     pub tx_date: String,
     pub label: String,

@@ -99,9 +99,22 @@ export interface AiInsightReport {
   created_at: string;
 }
 
+export interface AgentAction {
+  action: string;
+  summary: string;
+  ok: boolean;
+}
+
+export interface AgentAlert {
+  level: 'danger' | 'warning' | 'info';
+  title: string;
+  detail: string;
+}
+
 export interface ChatMessage {
   id: number;
   role: 'user' | 'assistant';
   content: string;
+  actions?: AgentAction[];
   created_at: string;
 }

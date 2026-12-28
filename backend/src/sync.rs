@@ -117,9 +117,10 @@ pub async fn resolve_ecosystem_config(
 
     let base = state.oussamma_base_url.trim_end_matches('/');
     let (cid, csec) = load_sync_client(state);
+    let mut sync_hint: Option<String> = None;
 
     if !cid.trim().is_empty() && !csec.trim().is_empty() {
-        if let Ok(resp) = state
+        match state
             .http_client
             .get(format!("{base}/api/admin/ecosystem-sync"))
             .header("X-Oidc-Client-Id", cid.trim())
@@ -128,27 +129,37 @@ pub async fn resolve_ecosystem_config(
             .send()
             .await
         {
-            if resp.status().is_success() {
-                if let Ok(parsed) = resp.json::<ParentEcosystemSync>().await {
-                    let ai = parsed
-                        .ai_config
-                        .filter(|a| a.enabled)
-                        .or_else(|| load_fallback_ai(state))
-                        .unwrap_or_default();
-                    let cfg = SyncedEcosystemConfig {
-                        connected: true,
-                        source: "oussamma.tn/api/admin/ecosystem-sync (Thème + IA)".to_string(),
-                        synced_at: parsed.synced_at.or_else(|| Some(Utc::now().to_rfc3339())),
-                        superadmin_email: parsed
-                            .superadmin_email
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| state.superadmin_email.clone()),
-                        design: parsed.design.unwrap_or_default(),
-                        ai_config: ai,
-                    };
-                    *state.cached_sync.write().await = (cfg.clone(), now_ts);
-                    return cfg;
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    if let Ok(parsed) = resp.json::<ParentEcosystemSync>().await {
+                        let ai = parsed
+                            .ai_config
+                            .filter(|a| a.enabled)
+                            .or_else(|| load_fallback_ai(state))
+                            .unwrap_or_default();
+                        let cfg = SyncedEcosystemConfig {
+                            connected: true,
+                            source: "oussamma.tn/api/admin/ecosystem-sync (Thème + IA)".to_string(),
+                            synced_at: parsed.synced_at.or_else(|| Some(Utc::now().to_rfc3339())),
+                            superadmin_email: parsed
+                                .superadmin_email
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| state.superadmin_email.clone()),
+                            design: parsed.design.unwrap_or_default(),
+                            ai_config: ai,
+                        };
+                        *state.cached_sync.write().await = (cfg.clone(), now_ts);
+                        return cfg;
+                    }
+                } else {
+                    let st = resp.status();
+                    sync_hint = Some(format!(
+                        "Sync IA refusé par oussamma.tn (HTTP {st} — vérifiez que le client Sync a le rôle super-admin uniquement sur oussamma.tn)"
+                    ));
                 }
+            }
+            Err(e) => {
+                sync_hint = Some(format!("Erreur réseau sync oussamma.tn : {e}"));
             }
         }
     }
@@ -167,6 +178,8 @@ pub async fn resolve_ecosystem_config(
                     connected: true,
                     source: if ai.enabled {
                         "oussamma.tn/api/bootstrap + IA locale".to_string()
+                    } else if let Some(hint) = sync_hint {
+                        hint
                     } else {
                         "oussamma.tn/api/bootstrap (Thème sync — configurez le Client Sync pour l'IA)".to_string()
                     },
