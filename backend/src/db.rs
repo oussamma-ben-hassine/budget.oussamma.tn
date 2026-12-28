@@ -94,6 +94,7 @@ pub fn init_db(conn: &Connection, oussamma_base_url: &str) -> Result<(), String>
             category TEXT NOT NULL DEFAULT 'Divers',
             tx_type TEXT NOT NULL DEFAULT 'expense',
             amount REAL NOT NULL,
+            balance_delta REAL,
             is_recurring INTEGER NOT NULL DEFAULT 0,
             notes TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
@@ -133,6 +134,10 @@ pub fn init_db(conn: &Connection, oussamma_base_url: &str) -> Result<(), String>
 
     let _ = conn.execute(
         "ALTER TABLE ai_chat_messages ADD COLUMN actions_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE transactions ADD COLUMN balance_delta REAL",
         [],
     );
 

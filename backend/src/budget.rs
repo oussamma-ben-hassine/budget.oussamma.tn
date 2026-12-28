@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::{
     auth::{api_error, db_err, ApiResult, AuthUser},
     db::AppState,
-    importer::{extract_pdf_layout_text, parse_statement_text, ParsedTx},
+    importer::{extract_pdf_layout_text, extract_sg_closing_balance, parse_statement_text, ParsedTx},
     llm::{call_llm, extract_json},
     models::{Account, AiInsightReport, BudgetCategory, Transaction},
     sync::resolve_ecosystem_config,
@@ -96,7 +96,23 @@ pub async fn list_accounts_handler(
     let mut stmt = conn
         .prepare(
             "SELECT a.id, a.user_id, a.name, a.bank, a.account_type, a.currency, a.initial_balance, a.overdraft_limit, a.created_at,
-                    COALESCE((SELECT SUM(CASE WHEN t.tx_type = 'income' THEN t.amount WHEN t.tx_type = 'expense' THEN -t.amount ELSE 0 END) FROM transactions t WHERE t.account_id = a.id), 0.0)
+                    COALESCE((SELECT SUM(
+                        COALESCE(
+                            t.balance_delta,
+                            CASE
+                                WHEN t.tx_type = 'income' THEN t.amount
+                                WHEN t.tx_type = 'expense' THEN -t.amount
+                                WHEN t.tx_type = 'transfer' AND (
+                                    LOWER(t.label) LIKE '%vir inst re%' OR
+                                    LOWER(t.label) LIKE '%vir recu%' OR
+                                    LOWER(t.label) LIKE '%recharge%' OR
+                                    LOWER(t.label) LIKE '%paiement reçu%'
+                                ) THEN t.amount
+                                WHEN t.tx_type = 'transfer' THEN -t.amount
+                                ELSE 0
+                            END
+                        )
+                    ) FROM transactions t WHERE t.account_id = a.id), 0.0)
              FROM accounts a WHERE a.user_id = ?1 ORDER BY a.id ASC",
         )
         .map_err(db_err)?;
@@ -494,8 +510,8 @@ fn insert_parsed_transactions(
             continue;
         }
         conn.execute(
-            "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, is_recurring, notes, created_at)
-             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO transactions (user_id, account_id, tx_date, label, merchant, category, tx_type, amount, balance_delta, is_recurring, notes, created_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 user_id,
                 account_id,
@@ -504,6 +520,7 @@ fn insert_parsed_transactions(
                 r.category,
                 r.tx_type,
                 r.amount,
+                r.balance_delta,
                 if r.is_recurring { 1 } else { 0 },
                 r.notes,
                 now
@@ -613,6 +630,54 @@ pub async fn import_file_handler(
     }
 
     let (inserted, skipped) = insert_parsed_transactions(&state, auth.user.id, target_aid, &parsed_rows)?;
+
+    if let Some((closing_date, closing_balance)) = extract_sg_closing_balance(&text) {
+        if let Ok(conn) = state.db.lock() {
+            let max_tx_date: Option<String> = conn
+                .query_row(
+                    "SELECT MAX(tx_date) FROM transactions WHERE user_id = ?1 AND account_id = ?2",
+                    params![auth.user.id, target_aid],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let is_latest = max_tx_date
+                .as_deref()
+                .map(|m| closing_date.as_str() >= m)
+                .unwrap_or(true);
+            if is_latest {
+                let sum_deltas: f64 = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(
+                            COALESCE(
+                                balance_delta,
+                                CASE
+                                    WHEN tx_type = 'income' THEN amount
+                                    WHEN tx_type = 'expense' THEN -amount
+                                    WHEN tx_type = 'transfer' AND (
+                                        LOWER(label) LIKE '%vir inst re%' OR
+                                        LOWER(label) LIKE '%vir recu%' OR
+                                        LOWER(label) LIKE '%recharge%' OR
+                                        LOWER(label) LIKE '%paiement reçu%'
+                                    ) THEN amount
+                                    WHEN tx_type = 'transfer' THEN -amount
+                                    ELSE 0
+                                END
+                            )
+                        ), 0.0) FROM transactions WHERE user_id = ?1 AND account_id = ?2",
+                        params![auth.user.id, target_aid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0.0);
+                let new_init = ((closing_balance - sum_deltas) * 100.0).round() / 100.0;
+                let _ = conn.execute(
+                    "UPDATE accounts SET initial_balance = ?1 WHERE id = ?2 AND user_id = ?3",
+                    params![new_init, target_aid, auth.user.id],
+                );
+            }
+        }
+    }
+
     Ok(Json(json!({
         "ok": true,
         "file": file_name,

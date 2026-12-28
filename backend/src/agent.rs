@@ -724,6 +724,7 @@ pub async fn parse_receipt_handler(
                     category: cat,
                     tx_type: "expense".to_string(),
                     amount: amt,
+                    balance_delta: -amt,
                     is_recurring: false,
                     notes: "Ticket scanné par IA".to_string(),
                 });
@@ -759,6 +760,8 @@ pub async fn parse_receipt_handler(
                     for it in arr {
                         let amt = it["amount"].as_f64().unwrap_or(0.0).abs();
                         if amt > 0.0 {
+                            let tt = it["tx_type"].as_str().unwrap_or("expense").to_string();
+                            let delta = if tt == "income" { amt } else { -amt };
                             extracted_items.push(ParsedTx {
                                 tx_date: it["tx_date"]
                                     .as_str()
@@ -767,8 +770,9 @@ pub async fn parse_receipt_handler(
                                     .to_string(),
                                 label: it["label"].as_str().unwrap_or("Dépense IA").to_string(),
                                 category: it["category"].as_str().unwrap_or("Divers").to_string(),
-                                tx_type: it["tx_type"].as_str().unwrap_or("expense").to_string(),
+                                tx_type: tt,
                                 amount: amt,
+                                balance_delta: delta,
                                 is_recurring: false,
                                 notes: "Extrait par IA".to_string(),
                             });
