@@ -298,13 +298,15 @@ pub struct SsoCallbackQuery {
 
 pub async fn sso_callback_oussamma_handler(
     state: State<AppState>,
+    headers: axum::http::HeaderMap,
     q: Query<SsoCallbackQuery>,
 ) -> Response {
-    sso_callback_handler(state, Path("oussamma".to_string()), q).await
+    sso_callback_handler(state, headers, Path("oussamma".to_string()), q).await
 }
 
 pub async fn sso_callback_handler(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(slug): Path<String>,
     Query(q): Query<SsoCallbackQuery>,
 ) -> Response {
@@ -419,6 +421,8 @@ pub async fn sso_callback_handler(
         Ok(t) => t,
         Err(e) => return html_error("Erreur session", &e),
     };
+    let ip = crate::notify::extract_ip(&headers);
+    crate::notify::notify_superadmin_event("budget.oussamma.tn", &user.email, &ip, "auth.sso_login", &format!("Plateforme: {platform}"));
 
     if platform == "android" {
         return Redirect::temporary(&format!(

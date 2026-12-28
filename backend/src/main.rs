@@ -1,3 +1,4 @@
+mod notify;
 mod admin;
 mod agent;
 mod auth;
